@@ -5,6 +5,8 @@
 - The package is not on npm: README and server.json no longer offer `npx`; install from the tarball on the GitHub
   release. `release.yml` attaches the tarball to a release for the tag and skips npm and the MCP Registry until the
   repository variable `NPM_PUBLISH` is `true`.
+- README quick start shows `ZENDESK_EMAIL` with an API token, and that changes
+  need `ZENDESK_ENABLE_WRITES=true`.
 
 ## 0.2.0
 

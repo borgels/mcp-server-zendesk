@@ -40,7 +40,14 @@ No tool deletes anything. Not yet covered (issues welcome): attachments on repli
 
 ## Quick start
 
-Requires Node.js 22 or later, your Zendesk subdomain and an OAuth access token, or an API token and the email of its user (Admin Center > Apps and integrations > APIs). Zendesk is retiring API tokens (they stop working on 30 April 2027); prefer OAuth. The package is not on npm; install it from the tarball attached to a [GitHub release](https://github.com/borgels/mcp-server-zendesk/releases) (replace `0.2.0` with the version you want):
+Requires Node.js 22 or later and your Zendesk subdomain (`acme` for `acme.zendesk.com`), plus one of:
+
+- an **OAuth access token**: set `ZENDESK_API_KEY` to it and leave `ZENDESK_EMAIL` unset; or
+- an **API token** (Admin Center > Apps and integrations > APIs > Zendesk API): set `ZENDESK_API_KEY` to the token and `ZENDESK_EMAIL` to the email of the agent or admin it belongs to. Zendesk is retiring API tokens (they stop working on 30 April 2027); prefer OAuth.
+
+Changes are off until `ZENDESK_ENABLE_WRITES=true`.
+
+The package is not on npm; install it from the tarball attached to a [GitHub release](https://github.com/borgels/mcp-server-zendesk/releases) (replace `0.2.0` with the version you want):
 
 ```bash
 npm install -g https://github.com/borgels/mcp-server-zendesk/releases/download/v0.2.0/mcp-server-zendesk-0.2.0.tgz
@@ -59,8 +66,9 @@ npm run build
 Claude Code:
 
 ```bash
+# With an API token (leave out ZENDESK_EMAIL for an OAuth token):
 claude mcp add zendesk \
-  --env ZENDESK_SUBDOMAIN=<subdomain> --env ZENDESK_API_KEY=<token> \
+  --env ZENDESK_SUBDOMAIN=<subdomain> --env ZENDESK_EMAIL=<you@example.com> --env ZENDESK_API_KEY=<token> \
   -- mcp-server-zendesk
 ```
 
@@ -73,6 +81,7 @@ Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio
       "command": "mcp-server-zendesk",
       "env": {
         "ZENDESK_SUBDOMAIN": "<subdomain>",
+        "ZENDESK_EMAIL": "<you@example.com>",
         "ZENDESK_API_KEY": "<token>"
       }
     }
@@ -90,6 +99,7 @@ Images are published to `ghcr.io/borgels/mcp-server-zendesk`: `latest` and the c
 TOKEN=$(openssl rand -hex 32); echo "$TOKEN"
 docker run -d --name zendesk-mcp -p 127.0.0.1:3000:3000 \
   -e ZENDESK_SUBDOMAIN=<subdomain> \
+  -e ZENDESK_EMAIL=<you@example.com> \
   -e ZENDESK_API_KEY=<token> \
   -e MCP_HTTP_TOKEN="$TOKEN" \
   ghcr.io/borgels/mcp-server-zendesk:latest
