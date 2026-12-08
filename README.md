@@ -18,6 +18,11 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Zendesk 
 | `zendesk_get_ticket` | One ticket, optionally with its conversation (comments with their authors, without the client metadata Zendesk keeps). |
 | `zendesk_get_ticket_metrics` | First reply, resolution and waiting times, reopens and replies for one ticket. |
 | `zendesk_queue_overview` | New, open, pending, on hold, unassigned and urgent or high tickets, created and solved in the last 7 days, for the account or one group (fixed form). |
+| `zendesk_sla_risk` | Unsolved tickets past or near an SLA target, per group and agent, the most urgent listed (fixed form). |
+| `zendesk_reply_times` | First reply and full resolution times (median, average, 90th percentile; calendar and business minutes) and reopens for tickets solved in a period, in total and per group; no figures per person (fixed form). |
+| `zendesk_count_tickets` | Tickets created, updated or solved in a period, counted by status, group, agent, tag, organization, priority or channel (fixed form). |
+| `zendesk_agent_workload` | Unsolved tickets per agent (new, open, pending, on hold, urgent or high, longest wait) for a group or the account, and the unassigned ones (fixed form). |
+| `zendesk_customer_history` | A customer's or organization's tickets over time: per status, per month, top tags and the most recent (fixed form). |
 | `zendesk_list_views` / `zendesk_view_tickets` | The views the user can use, with counts, and the tickets in one view. |
 | `zendesk_list_satisfaction_ratings` | Satisfaction ratings, good or bad, in a period. |
 | `zendesk_search_users` / `zendesk_get_user` | Customers and agents; one user with their recent tickets. |
@@ -35,6 +40,8 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Zendesk 
 | `zendesk_merge_tickets` *(write)* | Merge up to 5 tickets into one (cannot be undone). |
 | `zendesk_create_user` / `zendesk_update_user` *(write)* | Create and change customers. The role is always `end-user`; agents and administrators are refused. |
 | `zendesk_create_organization` / `zendesk_create_organizations` / `zendesk_update_organization` *(write)* | Create one or up to 100 organizations, and change one. |
+
+The overviews (`sla_risk`, `reply_times`, `count_tickets`, `agent_workload`, `customer_history`) read in as few requests as they can: counts from `GET /search/count`, ticket sets from the cursor-based `GET /search/export` (100 per request) and SLA targets and metrics from `GET /tickets/show_many` with `include=slas` or `include=metric_sets` (100 per request). Each reads at most 2,000 tickets and says `complete: false` when there were more; throttling (429) is retried within the client's budget. For a person they cover only the tickets the person may see.
 
 No tool deletes anything. Not yet covered (issues welcome): attachments on replies, side conversations, creating personal macros and views, suspended tickets.
 
