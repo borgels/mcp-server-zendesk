@@ -1,24 +1,35 @@
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
-import { ExampleHttpError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
+import { ZendeskHttpError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
 import { USER_AGENT } from '../version.js';
 
-export interface ExampleClientOptions {
-  /** API key. When omitted, read from EXAMPLE_API_KEY in `credentialEnv`. */
+export interface ZendeskClientOptions {
+  /**
+   * The secret: an OAuth access token (sent as `Authorization: Bearer`), or, together with `email`, a Zendesk API
+   * token (sent as Basic `{email}/token:{token}`). When omitted, read from ZENDESK_API_KEY in `credentialEnv`.
+   */
   apiKey?: string;
-  /** API base URL. When omitted, read from EXAMPLE_BASE_URL in `credentialEnv`. */
+  /**
+   * The email of the user an API token belongs to. Given: `apiKey` is an API token. Left out: `apiKey` is an OAuth
+   * access token. When omitted, read from ZENDESK_EMAIL in `credentialEnv`.
+   */
+  email?: string;
+  /**
+   * API base URL (`https://{subdomain}.zendesk.com/api/v2`). When omitted, built from ZENDESK_SUBDOMAIN, or read from
+   * ZENDESK_BASE_URL, in `credentialEnv`.
+   */
   baseUrl?: string;
   /**
-   * Where omitted credentials (apiKey, baseUrl) are read from. Defaults to
+   * Where omitted credentials (apiKey, email, baseUrl) are read from. Defaults to
    * process.env for the standalone server. The gateway passes `{}`, so an
    * embedded instance only ever uses the credentials it was given.
    */
   credentialEnv?: Env;
   fetchImpl?: typeof fetch;
-  /** Per-attempt timeout covering headers and body (default 30 s, env EXAMPLE_TIMEOUT_MS). */
+  /** Per-attempt timeout covering headers and body (default 30 s, env ZENDESK_TIMEOUT_MS). */
   timeoutMs?: number;
-  /** Maximum number of concurrent upstream requests from this client (default 4, env EXAMPLE_MAX_CONCURRENCY). */
+  /** Maximum number of concurrent upstream requests from this client (default 4, env ZENDESK_MAX_CONCURRENCY). */
   maxConcurrency?: number;
-  /** Largest successful response body read, in bytes (default 10 MB, env EXAMPLE_MAX_RESPONSE_BYTES). */
+  /** Largest successful response body read, in bytes (default 10 MB, env ZENDESK_MAX_RESPONSE_BYTES). */
   maxResponseBytes?: number;
   /** Total attempts for idempotent GETs on 429/502/503/504 and transient network errors (default 3). */
   maxAttempts?: number;
@@ -30,7 +41,7 @@ export interface ExampleClientOptions {
    * the response is returned to the caller instead.
    */
   retryBudgetMs?: number;
-  /** Allow a base URL outside UPSTREAM_HOST_SUFFIXES (env EXAMPLE_ALLOW_CUSTOM_BASE_URL=true). */
+  /** Allow a base URL outside UPSTREAM_HOST_SUFFIXES (env ZENDESK_ALLOW_CUSTOM_BASE_URL=true). */
   allowCustomBaseUrl?: boolean;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
@@ -40,15 +51,35 @@ export type QueryValue = string | number | boolean | null | undefined;
 
 type HttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
 
-/** Header that carries the API key. Change it to match the upstream API; error text redaction follows it. */
-export const API_KEY_HEADER = 'X-API-Key';
+/** Header that carries the credentials; error text redaction follows it. */
+export const API_KEY_HEADER = 'Authorization';
 
 /**
- * Hosts the API key may be sent to (exact host or any subdomain), e.g.
- * ['api.vendor.com']. Empty: any https host. Loopback http is always allowed
- * for local mocks.
+ * Hosts the credentials may be sent to (exact host or any subdomain). Loopback http is always allowed for local mocks.
  */
-export const UPSTREAM_HOST_SUFFIXES: readonly string[] = [];
+export const UPSTREAM_HOST_SUFFIXES: readonly string[] = ['zendesk.com'];
+
+/** A Zendesk subdomain: the `acme` in acme.zendesk.com. */
+const SUBDOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * The subdomain from what a person typed: `acme`, `acme.zendesk.com` or an address such as
+ * `https://acme.zendesk.com/agent/tickets/1`. Throws ConfigError (without quoting the input) for anything else.
+ */
+export function normalizeZendeskSubdomain(input: string): string {
+  let value = typeof input === 'string' ? input.trim().toLowerCase() : '';
+  value = value.replace(/^https?:\/\//, '').split(/[/?#]/)[0] ?? '';
+  if (value.endsWith('.zendesk.com')) value = value.slice(0, -'.zendesk.com'.length);
+  if (!SUBDOMAIN.test(value)) {
+    throw new ConfigError('That is not a Zendesk address. Give the subdomain, as in acme or acme.zendesk.com.');
+  }
+  return value;
+}
+
+/** The API base URL of a Zendesk account. */
+export function zendeskBaseUrl(subdomain: string): string {
+  return `https://${normalizeZendeskSubdomain(subdomain)}.zendesk.com/api/v2`;
+}
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES_LIMIT = 100 * 1024 * 1024;
@@ -104,6 +135,7 @@ export interface UpstreamClient {
   get<T>(path: string, query?: Record<string, QueryValue>): Promise<T>;
   post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T>;
   patch<T>(path: string, body?: unknown): Promise<T>;
+  put<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T>;
 }
 
 /**
@@ -119,11 +151,12 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
     get: (path, query) => client.get(path, query),
     post: refuse('POST'),
     patch: refuse('PATCH'),
+    put: refuse('PUT'),
   };
 }
 
 /**
- * Client for the upstream API. Authenticates with a single API key header.
+ * Client for the Zendesk API. Authenticates with an OAuth access token (Bearer) or an API token (Basic).
  *
  * Redirects are never followed, so the key cannot be forwarded to another
  * origin. Idempotent GETs are retried with backoff on throttling, gateway
@@ -135,9 +168,9 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
  * errors raised by the client, and the audit and tool results of calls
  * made through it, are redacted with it.
  */
-export class ExampleClient implements UpstreamClient {
+export class ZendeskClient implements UpstreamClient {
   readonly redactor: SecretRedactor;
-  private readonly apiKey?: string;
+  private readonly authorization?: string;
   readonly baseUrl?: string;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
@@ -148,30 +181,44 @@ export class ExampleClient implements UpstreamClient {
   private readonly semaphore: Semaphore;
   private readonly sleep: (ms: number) => Promise<void>;
 
-  constructor(options: ExampleClientOptions = {}) {
+  constructor(options: ZendeskClientOptions = {}) {
     const credentialEnv = options.credentialEnv ?? process.env;
-    this.apiKey = options.apiKey ?? readEnvString('EXAMPLE_API_KEY', credentialEnv);
-    this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.apiKey);
-    const baseUrl = options.baseUrl ?? readEnvString('EXAMPLE_BASE_URL', credentialEnv);
+    const apiKey = options.apiKey ?? readEnvString('ZENDESK_API_KEY', credentialEnv);
+    const email = options.email ?? (options.apiKey === undefined ? readEnvString('ZENDESK_EMAIL', credentialEnv) : undefined);
+    this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(apiKey);
+    if (apiKey) {
+      if (email !== undefined) {
+        // An API token goes as Basic {email}/token:{token}. The encoded form begins with the email, which is not
+        // secret, so it is matched whole only.
+        const basic = Buffer.from(`${email.trim()}/token:${apiKey}`, 'utf8').toString('base64');
+        this.redactor.addDerived(basic);
+        this.authorization = `Basic ${basic}`;
+      } else {
+        this.authorization = `Bearer ${apiKey}`;
+      }
+    }
+    const subdomain = options.baseUrl === undefined ? readEnvString('ZENDESK_SUBDOMAIN', credentialEnv) : undefined;
+    const baseUrl =
+      options.baseUrl ?? (subdomain !== undefined ? zendeskBaseUrl(subdomain) : readEnvString('ZENDESK_BASE_URL', credentialEnv));
     if (baseUrl !== undefined) {
       this.baseUrl = trimTrailingSlash(baseUrl);
       assertSafeBaseUrl(
         this.baseUrl,
-        options.allowCustomBaseUrl ?? readEnvBoolean('EXAMPLE_ALLOW_CUSTOM_BASE_URL', false),
+        options.allowCustomBaseUrl ?? readEnvBoolean('ZENDESK_ALLOW_CUSTOM_BASE_URL', false),
       );
     }
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.timeoutMs = intOption('timeoutMs', options.timeoutMs, 'EXAMPLE_TIMEOUT_MS', 30_000, 1, MAX_TIMER_MS);
+    this.timeoutMs = intOption('timeoutMs', options.timeoutMs, 'ZENDESK_TIMEOUT_MS', 30_000, 1, MAX_TIMER_MS);
     this.maxResponseBytes = intOption(
       'maxResponseBytes',
       options.maxResponseBytes,
-      'EXAMPLE_MAX_RESPONSE_BYTES',
+      'ZENDESK_MAX_RESPONSE_BYTES',
       DEFAULT_MAX_RESPONSE_BYTES,
       1,
       MAX_RESPONSE_BYTES_LIMIT,
     );
     this.semaphore = new Semaphore(
-      intOption('maxConcurrency', options.maxConcurrency, 'EXAMPLE_MAX_CONCURRENCY', 4, 1, 64),
+      intOption('maxConcurrency', options.maxConcurrency, 'ZENDESK_MAX_CONCURRENCY', 4, 1, 64),
     );
     this.maxAttempts = intOption('maxAttempts', options.maxAttempts, undefined, 3, 1, 10);
     this.retryBaseDelayMs = intOption('retryBaseDelayMs', options.retryBaseDelayMs, undefined, 500, 0, 60_000);
@@ -191,9 +238,13 @@ export class ExampleClient implements UpstreamClient {
     return this.request<T>('PATCH', this.buildUrl(path), body);
   }
 
+  async put<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T> {
+    return this.request<T>('PUT', this.buildUrl(path, query), body);
+  }
+
   buildUrl(path: string, query?: Record<string, QueryValue>): string {
     if (!this.baseUrl) {
-      throw new Error('Missing EXAMPLE_BASE_URL. Set it in the MCP server environment.');
+      throw new Error('Missing ZENDESK_SUBDOMAIN. Set it in the MCP server environment.');
     }
     const normalizedPath = path.startsWith('/') ? path : `/${path}`;
     const url = new URL(`${this.baseUrl}${normalizedPath}`);
@@ -209,13 +260,13 @@ export class ExampleClient implements UpstreamClient {
   }
 
   private headers(): Record<string, string> {
-    if (!this.apiKey) {
-      throw new Error('Missing EXAMPLE_API_KEY. Set it in the MCP server environment.');
+    if (!this.authorization) {
+      throw new Error('Missing ZENDESK_API_KEY. Set it in the MCP server environment.');
     }
     return {
       Accept: 'application/json',
       'User-Agent': USER_AGENT,
-      [API_KEY_HEADER]: this.apiKey,
+      [API_KEY_HEADER]: this.authorization,
     };
   }
 
@@ -239,7 +290,7 @@ export class ExampleClient implements UpstreamClient {
       if (!response.ok) {
         // The body is the vendor's text: it is never read into an error, a result or an audit record.
         await discardBody(response);
-        throw new ExampleHttpError({
+        throw new ZendeskHttpError({
           status: response.status,
           url: describeUrl(url),
           retryAfter: response.headers.get('retry-after') ?? undefined,
@@ -329,12 +380,12 @@ export class ExampleClient implements UpstreamClient {
   // Our own words with the method only: the address is configuration and is not quoted.
   private transportError(method: HttpMethod, _url: string, error: unknown): Error {
     if (isTimeoutError(error)) {
-      return new Error(this.redactor.redact(`Example API request timed out after ${this.timeoutMs} ms (${method}).`));
+      return new Error(this.redactor.redact(`Zendesk API request timed out after ${this.timeoutMs} ms (${method}).`));
     }
     // Only a system error code (ECONNREFUSED, ENOTFOUND, ...) from the cause, never its message.
     const code = (error instanceof Error ? (error.cause as { code?: unknown } | undefined)?.code : undefined) ?? undefined;
     const shown = typeof code === 'string' && SHOWN_NETWORK_CODES.has(code) ? ` (${code})` : '';
-    return new Error(this.redactor.redact(`Network error calling the Example API (${method})${shown}.`), { cause: error });
+    return new Error(this.redactor.redact(`Network error calling the Zendesk API (${method})${shown}.`), { cause: error });
   }
 }
 
@@ -392,8 +443,8 @@ function isRedirect(status: number): boolean {
 /** The redirect's Location is the vendor's text and is never quoted; only the status and our own request. */
 function redirectRefusedMessage(response: Response, method: HttpMethod, _url: string): string {
   return (
-    `Example API responded with a redirect (HTTP ${response.status}) for ${method}; ` +
-    'redirects are not followed. Check EXAMPLE_BASE_URL.'
+    `Zendesk API responded with a redirect (HTTP ${response.status}) for ${method}; ` +
+    'redirects are not followed. Check the Zendesk subdomain.'
   );
 }
 
@@ -473,7 +524,7 @@ async function readResponseBody(response: Response, maxBytes: number): Promise<u
   const declared = Number(response.headers.get('content-length') ?? 0);
   if (Number.isFinite(declared) && declared > maxBytes) {
     await discardBody(response);
-    throw new Error(`Example API response of ${declared} bytes exceeds the ${maxBytes} byte limit (EXAMPLE_MAX_RESPONSE_BYTES).`);
+    throw new Error(`Zendesk API response of ${declared} bytes exceeds the ${maxBytes} byte limit (ZENDESK_MAX_RESPONSE_BYTES).`);
   }
   let read: { bytes: Uint8Array; exceeded: boolean };
   try {
@@ -484,11 +535,11 @@ async function readResponseBody(response: Response, maxBytes: number): Promise<u
     if (isTimeoutError(error) || isTransientNetworkError(error)) {
       throw error;
     }
-    throw new Error('The Example API response could not be read.');
+    throw new Error('The Zendesk API response could not be read.');
   }
   const { bytes, exceeded } = read;
   if (exceeded) {
-    throw new Error(`Example API response exceeds the ${maxBytes} byte limit (EXAMPLE_MAX_RESPONSE_BYTES).`);
+    throw new Error(`Zendesk API response exceeds the ${maxBytes} byte limit (ZENDESK_MAX_RESPONSE_BYTES).`);
   }
   const text = new TextDecoder().decode(bytes);
   if (!text) {
@@ -518,11 +569,11 @@ function assertSafeBaseUrl(baseUrl: string, allowCustomHost: boolean): void {
   try {
     parsed = new URL(baseUrl);
   } catch {
-    throw new ConfigError('EXAMPLE_BASE_URL is not a valid URL.');
+    throw new ConfigError('ZENDESK_BASE_URL is not a valid URL.');
   }
 
   if (parsed.username || parsed.password || baseUrl.includes('?') || baseUrl.includes('#')) {
-    throw new ConfigError('EXAMPLE_BASE_URL must not contain credentials, a query string or a fragment.');
+    throw new ConfigError('ZENDESK_BASE_URL must not contain credentials, a query string or a fragment.');
   }
 
   if (isLocalHost(parsed.hostname) && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
@@ -547,8 +598,8 @@ function assertSafeBaseUrl(baseUrl: string, allowCustomHost: boolean): void {
 
   // The host is not quoted: it is a configuration value.
   throw new ConfigError(
-    `Refusing to send the API key to that host: EXAMPLE_BASE_URL must be on ${UPSTREAM_HOST_SUFFIXES.join(', ')}. ` +
-      'Set EXAMPLE_ALLOW_CUSTOM_BASE_URL=true to allow another host.',
+    `Refusing to send the API key to that host: ZENDESK_BASE_URL must be on ${UPSTREAM_HOST_SUFFIXES.join(', ')}. ` +
+      'Set ZENDESK_ALLOW_CUSTOM_BASE_URL=true to allow another host.',
   );
 }
 
