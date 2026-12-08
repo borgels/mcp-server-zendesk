@@ -11,6 +11,18 @@
   public reply. An agent's custom role is kept for ticket editing, merging,
   public comments, customer profiles and organizations. Anything unknown or
   unreadable refuses the call with a fixed text, and nothing is sent.
+- Guards against a model led by text in a ticket or an email. A new ticket's
+  first message is an internal note unless `public: true`. Emailing someone
+  not yet on the ticket (a public first message to a requester, a new
+  requester) needs `newRecipient: true`. A customer's organization and an
+  organization's email domains need `allowAccessChange: true`. Merging tickets
+  from different requesters needs `allowDifferentRequesters: true`. A macro's
+  reply is internal unless the macro makes it public, and the preview says the
+  same. `update_tickets` changes the status of at most 25 tickets per call.
+  The audit records `public`, `status`, `assigneeId`, `requesterId`, the
+  explicit yes fields and which access fields a change sets (a requester's
+  email only as a hash). `zendesk_reply_ticket` is annotated destructive: a
+  public reply cannot be taken back.
 
 ## 0.2.0
 

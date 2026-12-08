@@ -207,6 +207,7 @@ const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
 const SAMPLE_ANSWERS: Record<string, unknown> = {
   apply_macro: { result: { ticket: { status: 'solved' }, comment: { body: 'Done', public: true } } },
   update_user: { user: { id: 11, role: 'end-user' } },
+  merge_tickets: { tickets: [{ id: 101, requester_id: 1 }, { id: 102, requester_id: 1 }], job_status: { id: 'abc', status: 'queued' } },
 };
 
 describe('tool catalog', () => {

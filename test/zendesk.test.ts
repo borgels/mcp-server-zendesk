@@ -250,12 +250,15 @@ describe('changing tickets', () => {
   });
 
   it('merges into a target and answers the job, refusing a ticket merged into itself', async () => {
+    const sameRequester = { tickets: [35436, 35437, 35438].map(id => ({ id, requester_id: 20978392 })) };
     const { gw, fetchImpl } = gateway({
+      [`GET ${BASE}/tickets/show_many`]: { body: sameRequester },
       [`POST ${BASE}/tickets/35436/merge`]: { body: { job_status: { id: '8b726e606741012ffc2d782bcb7848fe', status: 'queued', total: 2 } } },
     });
     const result = await gw.callTool('merge_tickets', { targetTicketId: '35436', sourceTicketIds: ['35437', '35438'], targetComment: 'Merged' });
     expect(result.structuredContent).toMatchObject({ jobId: '8b726e606741012ffc2d782bcb7848fe', status: 'queued', total: 2 });
-    expect(calls(fetchImpl)[0]?.body).toEqual({
+    expect(calls(fetchImpl)[0]).toMatchObject({ path: '/tickets/show_many', query: { ids: '35436,35437,35438' } });
+    expect(calls(fetchImpl)[1]?.body).toEqual({
       ids: [35437, 35438],
       target_comment: 'Merged',
       target_comment_is_public: false,
@@ -263,14 +266,31 @@ describe('changing tickets', () => {
     });
     const self = await gw.callTool('merge_tickets', { targetTicketId: '35436', sourceTicketIds: ['35436'] });
     expect(self.isError).toBe(true);
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses to merge tickets from different requesters unless the caller allows it', async () => {
+    const tickets = { tickets: [{ id: 1, requester_id: 5 }, { id: 2, requester_id: 6 }] };
+    const { gw, fetchImpl } = gateway({
+      [`GET ${BASE}/tickets/show_many`]: { body: tickets },
+      [`POST ${BASE}/tickets/1/merge`]: { body: { job_status: { id: 'abc', status: 'queued' } } },
+    });
+    const refused = await gw.callTool('merge_tickets', { targetTicketId: '1', sourceTicketIds: ['2'] });
+    expect(texts(refused)[0]).toContain('allowDifferentRequesters');
+    expect(calls(fetchImpl).filter(call => call.method !== 'GET')).toEqual([]);
+    const allowed = await gw.callTool('merge_tickets', { targetTicketId: '1', sourceTicketIds: ['2'], allowDifferentRequesters: true });
+    expect(allowed.isError).toBeUndefined();
+    expect(calls(fetchImpl).filter(call => call.method !== 'GET')).toHaveLength(1);
   });
 });
 
 describe('customers and organizations', () => {
   it('always creates a customer as an end user', async () => {
     const { gw, fetchImpl } = gateway({ [`POST ${BASE}/users`]: { status: 201, body: { user: { id: 11, name: 'Jane', role: 'end-user' } } } });
-    const result = await gw.callTool('create_user', { name: 'Jane', email: 'jane@example.test', organizationId: '21', tags: ['vip'] });
+    const unasked = await gw.callTool('create_user', { name: 'Jane', organizationId: '21' });
+    expect(texts(unasked)[0]).toContain('allowAccessChange');
+    expect(fetchImpl).not.toHaveBeenCalled();
+    const result = await gw.callTool('create_user', { name: 'Jane', email: 'jane@example.test', organizationId: '21', tags: ['vip'], allowAccessChange: true });
     expect(result.isError).toBeUndefined();
     expect(calls(fetchImpl)[0]?.body).toEqual({
       user: { name: 'Jane', organization_id: 21, tags: ['vip'], email: 'jane@example.test', role: 'end-user' },
