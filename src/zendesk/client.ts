@@ -240,6 +240,11 @@ export class ZendeskClient implements UpstreamClient {
   private readonly authorization?: string;
   private readonly oauth?: Omit<ZendeskOAuthCredentials, 'refreshToken' | 'accessToken'>;
   private refreshToken?: string;
+  /**
+   * A refresh token Zendesk handed out that the host could not keep (onRefreshToken failed). It is the only one that
+   * still works, so the host's older one never replaces it, until the host has kept a newer one.
+   */
+  private unkeptRefreshToken?: string;
   private access?: { token: string; expiresAt: number };
   private readonly retired: string[] = [];
   private readonly retiredRefreshTokens: string[] = [];
@@ -492,6 +497,8 @@ export class ZendeskClient implements UpstreamClient {
     if (typeof token !== 'string' || !REFRESH_TOKEN_FORM.test(token.trim())) throw new Error(HOST_REFRESH_TOKEN_REFUSED);
     const current = token.trim();
     if (current === this.refreshToken) return;
+    // The host still holds the token before the one it could not keep, which Zendesk no longer takes: ours stays.
+    if (this.unkeptRefreshToken !== undefined && this.unkeptRefreshToken === this.refreshToken) return;
     this.redactor.addSecret(current);
     const replaced = this.refreshToken;
     this.refreshToken = current;
@@ -582,8 +589,11 @@ export class ZendeskClient implements UpstreamClient {
       if (oauth.onRefreshToken) {
         try {
           await oauth.onRefreshToken(rotated);
+          this.unkeptRefreshToken = undefined;
         } catch {
-          // The access token just issued is never used; it is let go like a replaced one.
+          // The access token just issued is never used; it is let go like a replaced one. The new refresh token is kept
+          // here, and the host's older one does not replace it (takeHostRefreshToken).
+          this.unkeptRefreshToken = rotated;
           this.retire(token);
           throw new Error(REFRESH_NOT_KEPT);
         }

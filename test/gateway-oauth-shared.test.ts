@@ -2,7 +2,7 @@
 // host's lock, and is tried once more with the host's newer token when another instance renewed in the meantime.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createZendeskGateway } from '../src/gateway.js';
-import { HOST_REFRESH_TOKEN_REFUSED } from '../src/zendesk/client.js';
+import { HOST_REFRESH_TOKEN_REFUSED, REFRESH_NOT_KEPT } from '../src/zendesk/client.js';
 
 // Placeholder credentials, made up for these tests: no real OAuth client or account.
 const CLIENT_SECRET = 'cs-Qm7Zr4Lp9Wx2Kv8TnB'; // gitleaks:allow
@@ -103,6 +103,33 @@ describe('a connection shared by several instances', () => {
     const results = await Promise.all([a.callTool('get_ticket', { ticketId: '1' }), b.callTool('get_ticket', { ticketId: '1' })]);
     expect(results.map(result => result.isError)).toEqual([undefined, undefined]);
     expect(zendesk.used.filter(token => token === FIRST_REFRESH)).toHaveLength(2);
+    expect(host.read()).toBe(zendesk.newest());
+  });
+
+  it('keeps the new token when the host could not store it, instead of taking the older one back from the host', async () => {
+    const zendesk = rotatingZendesk();
+    const host = store();
+    let failSave = true;
+    const gw = createZendeskGateway({
+      subdomain: 'acme',
+      clientId: 'example_client',
+      clientSecret: CLIENT_SECRET,
+      refreshToken: host.read(),
+      onRefreshToken: next => {
+        if (failSave) throw new Error('store down');
+        host.save(next);
+      },
+      currentRefreshToken: host.read,
+      fetchImpl: zendesk.fetchImpl,
+      maxAttempts: 1,
+    });
+    const first = await gw.callTool('get_ticket', { ticketId: '1' });
+    expect(first.content[0]?.text).toBe(REFRESH_NOT_KEPT);
+    // The host still holds the first token, which Zendesk no longer takes; the instance renews with the new one.
+    failSave = false;
+    const second = await gw.callTool('get_ticket', { ticketId: '1' });
+    expect(second.isError).toBeUndefined();
+    expect(zendesk.used).toEqual([FIRST_REFRESH, 'rt1-Pw4Ks9Dy6Lu1Ae3Ro']);
     expect(host.read()).toBe(zendesk.newest());
   });
 
