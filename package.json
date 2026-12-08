@@ -1,8 +1,8 @@
 {
-  "name": "mcp-server-example",
-  "version": "0.8.1",
-  "mcpName": "io.github.borgels/mcp-server-example",
-  "description": "Unofficial MCP server for the Example API.",
+  "name": "mcp-server-zendesk",
+  "version": "0.1.0",
+  "mcpName": "io.github.borgels/mcp-server-zendesk",
+  "description": "Unofficial MCP server for Zendesk Support: tickets, replies, macros, views, customers and organizations.",
   "type": "module",
   "main": "./dist/transports/stdio.js",
   "exports": {
@@ -20,7 +20,7 @@
     ".env.example"
   ],
   "bin": {
-    "mcp-server-example": "./dist/transports/stdio.js"
+    "mcp-server-zendesk": "./dist/transports/stdio.js"
   },
   "scripts": {
     "build": "tsup src/transports/stdio.ts src/transports/http.ts src/gateway.ts --format esm --dts --clean --sourcemap",
@@ -33,12 +33,15 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/borgels/mcp-server-example.git"
+    "url": "git+https://github.com/borgels/mcp-server-zendesk.git"
   },
   "keywords": [
     "mcp",
     "model-context-protocol",
-    "example"
+    "zendesk",
+    "helpdesk",
+    "customer-service",
+    "tickets"
   ],
   "author": "",
   "license": "FSL-1.1-ALv2",
@@ -46,9 +49,9 @@
     "node": ">=22"
   },
   "bugs": {
-    "url": "https://github.com/borgels/mcp-server-example/issues"
+    "url": "https://github.com/borgels/mcp-server-zendesk/issues"
   },
-  "homepage": "https://github.com/borgels/mcp-server-example#readme",
+  "homepage": "https://github.com/borgels/mcp-server-zendesk#readme",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "zod": "^4.6.7"
