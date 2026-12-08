@@ -46,4 +46,4 @@ Every tool the server offers. The write tools run only with `ZENDESK_ENABLE_WRIT
 
 The overviews (`sla_risk`, `reply_times`, `count_tickets`, `agent_workload`, `customer_history`) read in as few requests as they can: counts from `GET /search/count`, ticket sets from the cursor-based `GET /search/export` (100 per request) and SLA targets and metrics from `GET /tickets/show_many` with `include=slas` or `include=metric_sets` (100 per request). Each reads at most 2,000 tickets and says `complete: false` when there were more; throttling (429) is retried within the client's budget. For a person they cover only the tickets the person may see.
 
-No tool deletes anything. Not yet covered (issues welcome): attachments on replies, side conversations, creating personal macros and views, suspended tickets.
+No tool deletes anything. Not yet covered (issues welcome): side conversations, creating personal macros and views, suspended tickets.
