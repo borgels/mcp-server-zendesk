@@ -31,6 +31,20 @@ export interface ZendeskOAuthCredentials {
    * sent to the API; the next call renews again (with the new refresh token, kept in memory) and offers the newer one.
    */
   onRefreshToken?: (refreshToken: string) => void | Promise<void>;
+  /**
+   * For a connection that several instances share (processes, servers): the refresh token the host holds now, read
+   * before every renewal, so an instance renews with the newest token even when another instance renewed since. When
+   * Zendesk refuses a renewal (400, 401, 403) and this returns another token than the one just tried, the renewal is
+   * tried once more with it. The value is a secret and must look like one (printable ASCII, 16 characters or more).
+   */
+  currentRefreshToken?: () => string | Promise<string>;
+  /**
+   * For a connection that several instances share: runs each renewal under the host's own lock for this connection (a
+   * database advisory lock, say), so two instances never renew at the same time. The client calls it with the renewal
+   * and awaits it; inside it, `currentRefreshToken` is read, Zendesk is asked and `onRefreshToken` is awaited. A lock
+   * that throws fails the call unsent.
+   */
+  renewalLock?: <T>(renew: () => Promise<T>) => Promise<T>;
 }
 
 export interface ZendeskClientOptions {
@@ -126,6 +140,11 @@ export const REFRESH_NOT_KEPT =
 /** With OAuth the address must be Zendesk's own: the client secret is never sent anywhere else. */
 const OAUTH_HOST_REFUSED =
   'With OAuth the address must be https://{subdomain}.zendesk.com: the client secret and refresh token are sent to no other host.';
+/** The error when the host's current refresh token is not one. Nothing was sent. */
+export const HOST_REFRESH_TOKEN_REFUSED =
+  "Refused: the refresh token the host holds now is not a usable token, so nothing was sent to Zendesk.";
+/** What a refresh token looks like: printable ASCII, 16 to 8192 characters. */
+const REFRESH_TOKEN_FORM = /^[\x21-\x7e]{16,8192}$/;
 /** Access tokens replaced by a renewal that stay redacted (an error in flight may still hold one). */
 const RETIRED_TOKENS_KEPT = 2;
 
@@ -246,7 +265,13 @@ export class ZendeskClient implements UpstreamClient {
       : (options.email ?? (options.apiKey === undefined ? readEnvString('ZENDESK_EMAIL', credentialEnv) : undefined));
     this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(apiKey);
     if (oauth) {
-      this.oauth = { clientId: oauth.clientId, clientSecret: oauth.clientSecret, onRefreshToken: oauth.onRefreshToken };
+      this.oauth = {
+        clientId: oauth.clientId,
+        clientSecret: oauth.clientSecret,
+        onRefreshToken: oauth.onRefreshToken,
+        currentRefreshToken: oauth.currentRefreshToken,
+        renewalLock: oauth.renewalLock,
+      };
       this.refreshToken = oauth.refreshToken;
       this.redactor.addSecret(oauth.clientSecret).addSecret(oauth.refreshToken).addSecret(oauth.accessToken);
       // A given access token's lifetime is not known: it is used until Zendesk answers 401.
@@ -406,10 +431,13 @@ export class ZendeskClient implements UpstreamClient {
     return url.toString();
   }
 
-  /** The access token in use, renewed when it is about to expire. One renewal at a time per client. */
+  /**
+   * The access token in use, renewed when it is about to expire. One renewal at a time per client; with the host's
+   * renewalLock, one at a time per connection across instances.
+   */
   private async accessToken(): Promise<string> {
     if (this.access && this.access.expiresAt - TOKEN_EARLY_RENEWAL_MS > this.now()) return this.access.token;
-    this.pendingToken ??= this.renewAccessToken().finally(() => {
+    this.pendingToken ??= this.renewShared().finally(() => {
       this.pendingToken = undefined;
     });
     return this.pendingToken;
@@ -421,6 +449,53 @@ export class ZendeskClient implements UpstreamClient {
       this.access = undefined;
       this.retire(token);
     }
+  }
+
+  /**
+   * One renewal for a connection that may be shared: under the host's lock when it gives one, with the newest refresh
+   * token the host holds, and once more when Zendesk refused the token just tried and the host now holds another
+   * (another instance renewed in the meantime).
+   */
+  private async renewShared(): Promise<string> {
+    const oauth = this.oauth as NonNullable<typeof this.oauth>;
+    const renew = async (): Promise<string> => {
+      await this.takeHostRefreshToken();
+      const tried = this.refreshToken;
+      try {
+        return await this.renewAccessToken();
+      } catch (error) {
+        if (!(error instanceof ZendeskTokenError) || !oauth.currentRefreshToken) throw error;
+        await this.takeHostRefreshToken();
+        if (this.refreshToken === tried) throw error;
+        return this.renewAccessToken();
+      }
+    };
+    if (!oauth.renewalLock) return renew();
+    let renewed: string | undefined;
+    await oauth.renewalLock(async () => {
+      renewed = await renew();
+    });
+    if (renewed === undefined) throw new Error('The host\'s renewal lock returned without renewing; nothing was sent to Zendesk.');
+    return renewed;
+  }
+
+  /** Takes the refresh token the host holds now (currentRefreshToken), when it gives one and it differs from ours. */
+  private async takeHostRefreshToken(): Promise<void> {
+    const read = this.oauth?.currentRefreshToken;
+    if (!read) return;
+    let token: unknown;
+    try {
+      token = await read();
+    } catch {
+      throw new Error(HOST_REFRESH_TOKEN_REFUSED);
+    }
+    if (typeof token !== 'string' || !REFRESH_TOKEN_FORM.test(token.trim())) throw new Error(HOST_REFRESH_TOKEN_REFUSED);
+    const current = token.trim();
+    if (current === this.refreshToken) return;
+    this.redactor.addSecret(current);
+    const replaced = this.refreshToken;
+    this.refreshToken = current;
+    if (replaced) this.retireRefreshToken(replaced);
   }
 
   /** A replaced refresh token stays redacted for RETIRED_TOKENS_KEPT renewals; older ones are let go. */
@@ -493,7 +568,7 @@ export class ZendeskClient implements UpstreamClient {
         : undefined;
     this.redactor.addSecret(token);
     const rotated = value.refresh_token;
-    if (typeof rotated === 'string' && /^[\x21-\x7e]{16,8192}$/.test(rotated) && rotated !== this.refreshToken) {
+    if (typeof rotated === 'string' && REFRESH_TOKEN_FORM.test(rotated) && rotated !== this.refreshToken) {
       // Zendesk rotates refresh tokens and the old one stops working: the new one is used from now on, and both stay
       // redacted.
       this.redactor.addSecret(rotated);

@@ -191,6 +191,8 @@ export interface ZendeskGatewayApiKeyOptions extends ZendeskGatewayCommonOptions
   refreshToken?: never;
   accessToken?: never;
   onRefreshToken?: never;
+  currentRefreshToken?: never;
+  renewalLock?: never;
 }
 
 /**
@@ -210,6 +212,13 @@ export interface ZendeskGatewayOAuthOptions extends ZendeskGatewayCommonOptions 
   onRefreshToken?: (refreshToken: string) => void | Promise<void>;
   /** An access token to start with (optional; a secret). Used until Zendesk answers 401, then renewed. */
   accessToken?: string;
+  /**
+   * For a connection several instances share: the refresh token the host holds now, read before every renewal (see
+   * ZendeskOAuthCredentials.currentRefreshToken).
+   */
+  currentRefreshToken?: () => string | Promise<string>;
+  /** For a connection several instances share: the host's lock around each renewal (see ZendeskOAuthCredentials.renewalLock). */
+  renewalLock?: <T>(renew: () => Promise<T>) => Promise<T>;
   apiKey?: never;
   email?: never;
 }
@@ -307,7 +316,7 @@ export { normalizeZendeskSubdomain, zendeskBaseUrl };
 
 type SecretName = 'apiKey' | 'clientSecret' | 'refreshToken' | 'accessToken';
 const SECRET_NAMES: readonly SecretName[] = ['apiKey', 'clientSecret', 'refreshToken', 'accessToken'];
-const OAUTH_OPTIONS = ['clientId', 'clientSecret', 'refreshToken', 'accessToken', 'onRefreshToken'] as const;
+const OAUTH_OPTIONS = ['clientId', 'clientSecret', 'refreshToken', 'accessToken', 'onRefreshToken', 'currentRefreshToken', 'renewalLock'] as const;
 
 /** One option, read without trusting the shape of what the host passed. */
 function optionOf(options: ZendeskGatewayOptions, name: string): unknown {
@@ -386,6 +395,14 @@ function admittedCredentials(options: ZendeskGatewayOptions, guard: SecretRedact
   if (onRefreshToken !== undefined && typeof onRefreshToken !== 'function') {
     throw new ConfigError('createZendeskGateway: options.onRefreshToken must be a function that keeps the new refresh token.');
   }
+  const currentRefreshToken = optionOf(options, 'currentRefreshToken');
+  if (currentRefreshToken !== undefined && typeof currentRefreshToken !== 'function') {
+    throw new ConfigError('createZendeskGateway: options.currentRefreshToken must be a function that reads the refresh token the host holds now.');
+  }
+  const renewalLock = optionOf(options, 'renewalLock');
+  if (renewalLock !== undefined && typeof renewalLock !== 'function') {
+    throw new ConfigError('createZendeskGateway: options.renewalLock must be a function that runs a renewal under the host\'s lock.');
+  }
   return {
     kind: 'oauth',
     oauth: {
@@ -394,6 +411,10 @@ function admittedCredentials(options: ZendeskGatewayOptions, guard: SecretRedact
       refreshToken,
       ...(accessToken === undefined ? {} : { accessToken }),
       ...(onRefreshToken === undefined ? {} : { onRefreshToken: onRefreshToken as ZendeskOAuthCredentials['onRefreshToken'] }),
+      ...(currentRefreshToken === undefined
+        ? {}
+        : { currentRefreshToken: currentRefreshToken as ZendeskOAuthCredentials['currentRefreshToken'] }),
+      ...(renewalLock === undefined ? {} : { renewalLock: renewalLock as ZendeskOAuthCredentials['renewalLock'] }),
     },
     secrets,
   };
@@ -458,6 +479,8 @@ function buildGateway(options: ZendeskGatewayOptions, credentials: GatewayCreden
     refreshToken: _refreshToken,
     accessToken: _accessToken,
     onRefreshToken: _onRefreshToken,
+    currentRefreshToken: _currentRefreshToken,
+    renewalLock: _renewalLock,
     ...clientOptions
   } = options;
   const baseUrl =
