@@ -104,8 +104,8 @@ describe('counting tickets', () => {
     const { client, requests } = fake(url => (path(url) === '/search/count' ? { count: url.searchParams.get('query')?.endsWith('open') ? 4 : 1 } : undefined));
     const result = await countTickets(client, { from: '2026-11-01', to: '2026-11-30', groupBy: 'status', status: ['open', 'solved'] }, NOW);
     expect(requests.map(url => url.searchParams.get('query'))).toEqual([
-      'type:ticket created>=2026-11-01 created<=2026-11-30 status:open status:solved status:open',
-      'type:ticket created>=2026-11-01 created<=2026-11-30 status:open status:solved status:solved',
+      'type:ticket created>=2026-11-01 created<=2026-11-30 status:open',
+      'type:ticket created>=2026-11-01 created<=2026-11-30 status:solved',
     ]);
     expect(result).toMatchObject({ total: 5, counted: 5, complete: true, groups: [{ key: 'open', count: 4 }, { key: 'solved', count: 1 }] });
   });
@@ -164,6 +164,21 @@ describe('agent workload', () => {
       { agentId: '503', name: 'Agent C', new: 0, open: 0, pending: 0, onHold: 1, urgentOrHigh: 0, oldestUpdatedAt: '2026-12-01T10:00:00Z' },
       { agentId: '502', name: 'Agent B', new: 0, open: 0, pending: 0, onHold: 0, urgentOrHigh: 0, oldestUpdatedAt: null },
     ]);
+  });
+
+  it("counts nothing outside the person's groups, even for a group filter (Zendesk reads repeats as \"or\")", async () => {
+    const { client, requests } = fake(url => {
+      if (path(url) === '/users/search') return { users: [{ id: 501, email: 'a@example.test', role: 'agent', ticket_restriction: 'groups' }] };
+      if (path(url).endsWith('/group_memberships')) return { group_memberships: [{ group_id: 70 }, { group_id: 71 }] };
+      if (path(url) === '/search/count') return { count: 9 };
+      return { results: [], meta: { has_more: false } };
+    });
+    const actAs = { actAs: { email: 'a@example.test' } };
+    const outside = await runInCallScope(actAs, () => countTickets(client, { from: '2026-11-01', groupBy: 'status', groupId: '99' }, NOW));
+    expect(outside).toMatchObject({ total: 0, groups: [] });
+    expect(requests.some(url => path(url).startsWith('/search'))).toBe(false);
+    await runInCallScope(actAs, () => countTickets(client, { from: '2026-11-01', groupBy: 'status', groupId: '71', status: ['open'] }, NOW));
+    expect(requests.find(url => path(url) === '/search/count')?.searchParams.get('query')).toBe('type:ticket group:71 created>=2026-11-01 created<=2026-12-08 status:open');
   });
 
   it('shows a person who sees only their own tickets only their own workload', async () => {

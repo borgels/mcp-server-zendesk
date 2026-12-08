@@ -1,6 +1,6 @@
 import { z } from 'zod/v4';
 import { encodePathParam } from '../path-params.js';
-import { accessTerms, actingPerson, maySeeTicket, ownershipOf, type ActingPerson } from './acting.js';
+import { accessTerms, actingPerson, maySeeTicket, ownershipOf, scopeTerms, type ActingPerson } from './acting.js';
 import type { UpstreamClient } from './client.js';
 import { count, idText, list, record, tags, text, ticketSummary, toTicketSummary, type TicketSummary } from './form.js';
 
@@ -26,10 +26,16 @@ const dateRange = {
   to: z.iso.date().optional().describe('Last day of the period, included (YYYY-MM-DD; default today).'),
 };
 
-/** The person's search terms, or null when they may see no tickets at all. */
-async function scope(client: UpstreamClient): Promise<{ person: ActingPerson | undefined; terms: string[] | null }> {
+/**
+ * The person's access terms with the search's own filters (scopeTerms: a filter on the access keyword narrows it, never
+ * widens it), or null when no ticket the person may see can match.
+ */
+async function scope(
+  client: UpstreamClient,
+  filters: ReadonlyArray<string | undefined | null | false> = [],
+): Promise<{ person: ActingPerson | undefined; terms: string[] | null }> {
   const person = await actingPerson(client);
-  return { person, terms: accessTerms(person) };
+  return { person, terms: scopeTerms(accessTerms(person), filters) };
 }
 
 /** Every ticket a search finds, up to `limit`, through the export endpoint; `complete` says whether all were read. */
@@ -132,10 +138,10 @@ type SlaRow = z.infer<typeof slaRiskOutputShape.tickets.element>;
 
 export async function slaRisk(client: UpstreamClient, input: { groupId?: string; withinHours?: number }, now: Date = new Date()) {
   const within = (input.withinHours ?? 2) * 60;
-  const { person, terms } = await scope(client);
+  const { person, terms } = await scope(client, [input.groupId && `group:${input.groupId}`]);
   const empty = { checked: 0, complete: true, breached: 0, atRisk: 0, byGroup: [], byAgent: [], tickets: [] };
   if (terms === null) return empty;
-  const found = await exportTickets(client, join('type:ticket status<solved', terms, input.groupId && `group:${input.groupId}`), person);
+  const found = await exportTickets(client, join('type:ticket status<solved', terms), person);
   const { tickets } = await showMany(client, found.tickets.map(ticket => idText(ticket.id) ?? '').filter(Boolean), 'slas');
   const rows: SlaRow[] = [];
   for (const ticket of tickets) {
@@ -247,13 +253,9 @@ function times(metrics: Array<Record<string, unknown>>): z.infer<typeof timesSha
 
 export async function replyTimes(client: UpstreamClient, input: { from: string; to?: string; groupId?: string }, now: Date = new Date()) {
   const to = input.to ?? today(now);
-  const { person, terms } = await scope(client);
+  const { person, terms } = await scope(client, [input.groupId && `group:${input.groupId}`]);
   if (terms === null) return { from: input.from, to, complete: true, total: times([]), byGroup: [] };
-  const found = await exportTickets(
-    client,
-    join('type:ticket', terms, periodTerms('solved', input.from, to), input.groupId && `group:${input.groupId}`),
-    person,
-  );
+  const found = await exportTickets(client, join('type:ticket', terms, periodTerms('solved', input.from, to)), person);
   const ids = found.tickets.map(ticket => idText(ticket.id) ?? '').filter(Boolean);
   const { tickets, metricSets } = await showMany(client, ids, 'metric_sets');
   const groupOf = new Map(tickets.map(ticket => [idText(ticket.id), idText(ticket.group_id)]));
@@ -306,16 +308,12 @@ export async function countTickets(
 ) {
   const to = input.to ?? today(now);
   const dateField = input.dateField ?? 'created';
-  const { person, terms } = await scope(client);
+  const { person, terms } = await scope(client, [input.groupId && `group:${input.groupId}`]);
   const base = { from: input.from, to, dateField, groupBy: input.groupBy };
   if (terms === null) return { ...base, total: 0, counted: 0, complete: true, groups: [] };
-  const query = join(
-    'type:ticket',
-    terms,
-    periodTerms(dateField, input.from, to),
-    input.groupId && `group:${input.groupId}`,
-    (input.status ?? []).map(status => `status:${status}`),
-  );
+  // Without the status filter: Zendesk reads repeated status terms as "or", so each status count adds exactly one.
+  const unfiltered = join('type:ticket', terms, periodTerms(dateField, input.from, to));
+  const query = join(unfiltered, (input.status ?? []).map(status => `status:${status}`));
   const totalOf = async (q: string) => {
     try {
       return count(record(await client.get(SEARCH_COUNT.path, { query: q })).count);
@@ -326,7 +324,7 @@ export async function countTickets(
   if (input.groupBy === 'status') {
     // One count per status: exact, whatever the number of tickets.
     const statuses = input.status?.length ? input.status : [...STATUSES];
-    const groups = await Promise.all(statuses.map(async status => ({ key: status, count: await totalOf(`${query} status:${status}`) })));
+    const groups = await Promise.all(statuses.map(async status => ({ key: status, count: await totalOf(`${unfiltered} status:${status}`) })));
     const known = groups.filter((group): group is { key: string; count: number } => group.count !== null);
     const counted = known.reduce((sum, group) => sum + group.count, 0);
     return {
@@ -395,9 +393,9 @@ export const agentWorkloadOutputShape = {
 };
 
 export async function agentWorkload(client: UpstreamClient, input: { groupId?: string }) {
-  const { person, terms } = await scope(client);
+  const { person, terms } = await scope(client, [input.groupId && `group:${input.groupId}`]);
   if (terms === null) return { groupId: input.groupId ?? null, complete: true, unassigned: 0, agents: [] };
-  const found = await exportTickets(client, join('type:ticket status<solved', terms, input.groupId && `group:${input.groupId}`), person);
+  const found = await exportTickets(client, join('type:ticket status<solved', terms), person);
   type Load = { new: number; open: number; pending: number; onHold: number; urgentOrHigh: number; oldestUpdatedAt: string | null };
   const loads = new Map<string, Load>();
   let unassigned = 0;
@@ -478,11 +476,11 @@ export async function customerHistory(
     throw new Error('Give the customer as userId or as organizationId, one of them.');
   }
   const since = input.since ?? new Date(Date.UTC(now.getUTCFullYear() - 1, now.getUTCMonth(), 1)).toISOString().slice(0, 10);
-  const { person, terms } = await scope(client);
+  const who = input.userId ? `requester:${input.userId}` : `organization:${input.organizationId}`;
+  const { person, terms } = await scope(client, [who]);
   const empty = { since, complete: true, total: 0, byStatus: [], byMonth: [], topTags: [], recent: [] as TicketSummary[] };
   if (terms === null) return empty;
-  const who = input.userId ? `requester:${input.userId}` : `organization:${input.organizationId}`;
-  const found = await exportTickets(client, join('type:ticket', who, terms, `created>=${since}`), person);
+  const found = await exportTickets(client, join('type:ticket', terms, `created>=${since}`), person);
   const statuses = new Map<string | null, number>();
   const months = new Map<string, { created: number; solved: number }>();
   const tagCounts = new Map<string, number>();
