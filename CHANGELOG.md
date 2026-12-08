@@ -28,6 +28,14 @@
   the newest refresh token, and tried once more when Zendesk refused the old
   one and the host holds a newer one) and `renewalLock` (runs each renewal
   under the host's own lock for the connection).
+- Five overviews for everyday work, each in a fixed form: `zendesk_sla_risk`
+  (tickets past or near an SLA target, per group and agent),
+  `zendesk_reply_times` (first reply and resolution times per group for a
+  period, no figures per person), `zendesk_count_tickets` (counts by status,
+  group, agent, tag, organization, priority or channel), `zendesk_agent_workload`
+  (unsolved tickets per agent) and `zendesk_customer_history` (a customer's or
+  organization's tickets over time). They use search count, search export
+  and show_many, read at most 2,000 tickets and say when they did not read all.
 
 ## 0.2.0
 

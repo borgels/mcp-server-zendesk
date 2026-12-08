@@ -95,7 +95,10 @@ describe('the sink check', () => {
   it('holds for keys spliced from the outputs of a normal session', async () => {
     const base = await outputs('Zq7pX2vK9mWb4TnR8yLc3HdJ6fGs1QeU');
     expect(base.refused).toBeUndefined();
-    const texts = [...base.outputs, ...base.results].flatMap(output => visibleTexts(output)).filter(text => text.length >= 6);
+    // Windows from the tool list and from the other outputs (audit records, results) in turn: the tool list is so much
+    // longer that drawing from one pool would almost only try keys the first filter refuses.
+    const textsOf = (values: unknown[]) => values.flatMap(output => visibleTexts(output)).filter(text => text.length >= 6);
+    const pools = [textsOf(base.outputs.slice(0, 1)), textsOf([...base.outputs.slice(1), ...base.results])];
     let seed = 7;
     const random = (n: number) => {
       seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
@@ -104,6 +107,7 @@ describe('the sink check', () => {
     const filler = (n: number) => Array.from({ length: n }, () => String.fromCharCode(0x30 + random(43))).join('');
     let admitted = 0;
     for (let round = 0; round < 60; round += 1) {
+      const texts = pools[round % 2]!;
       const text = texts[random(texts.length)]!;
       const start = random(text.length - 5);
       const window = text.slice(start, start + 6);
