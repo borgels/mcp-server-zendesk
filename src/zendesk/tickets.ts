@@ -64,6 +64,15 @@ export const newRecipientSchema = z
 export const NEW_RECIPIENT_NEEDED =
   'This would email someone who is not yet on the ticket. Give newRecipient: true only when the person asked for exactly that; nothing was sent.';
 
+/** A person on a ticket's CC or follower list: their user id, or an email (Zendesk creates a customer for a new one). */
+const personRefSchema = z.union([idSchema, z.email().max(254)]);
+const ccListSchema = z.array(personRefSchema).min(1).max(48);
+
+/** Zendesk's `email_ccs` / `followers` entries for a list of user ids or emails. */
+function peopleChanges(refs: readonly string[] | undefined, action: 'put' | 'delete') {
+  return (refs ?? []).map(ref => (/^\d+$/.test(ref) ? { user_id: idNumber(ref), action } : { user_email: ref, action }));
+}
+
 const pageSchema = z.number().int().min(1).max(100).optional().describe('Page, from 1 (default 1).');
 const perPageSchema = z.number().int().min(1).max(100).optional().describe('Results per page, 1-100 (default 25).');
 
@@ -413,6 +422,9 @@ export const createTicketShape = {
   tags: z.array(tagSchema).max(50).optional().describe('Tags.'),
   customFields: customFieldsSchema.optional().describe('Custom field values.'),
   dueAt: z.iso.datetime({ offset: true }).optional().describe('Due date for a task (ISO 8601).'),
+  ccs: ccListSchema
+    .optional()
+    .describe('People to CC (user ids or emails): Zendesk emails them the public replies. Needs newRecipient.'),
 };
 
 type CreateTicketInput = {
@@ -433,6 +445,7 @@ type CreateTicketInput = {
   tags?: string[];
   customFields?: Array<{ id: string; value: unknown }>;
   dueAt?: string;
+  ccs?: string[];
 };
 
 export async function createTicket(client: UpstreamClient, input: CreateTicketInput) {
@@ -442,6 +455,7 @@ export async function createTicket(client: UpstreamClient, input: CreateTicketIn
   // Internal unless the caller says public: a public first message is emailed to the requester.
   const isPublic = input.public === true;
   if (isPublic && (input.requesterEmail || input.requesterId) && input.newRecipient !== true) throw new Error(NEW_RECIPIENT_NEEDED);
+  if (input.ccs?.length && input.newRecipient !== true) throw new Error(NEW_RECIPIENT_NEEDED);
   const person = await actingPerson(client);
   await assertPersonMay(client, person, { publicComment: isPublic });
   const actor = person?.id;
@@ -463,6 +477,7 @@ export async function createTicket(client: UpstreamClient, input: CreateTicketIn
   if (input.tags) ticket.tags = input.tags;
   if (input.customFields) ticket.custom_fields = customFields(input.customFields);
   if (input.dueAt) ticket.due_at = input.dueAt;
+  if (input.ccs?.length) ticket.email_ccs = peopleChanges(input.ccs, 'put');
   return changedTicket(await client.post('/tickets', { ticket }));
 }
 
@@ -522,6 +537,26 @@ export const updateTicketShape = {
   newRecipient: newRecipientSchema,
   customFields: customFieldsSchema.optional().describe('Custom field values to set.'),
   dueAt: z.union([z.iso.datetime({ offset: true }), z.null()]).optional().describe('Due date for a task (ISO 8601), or null to clear it.'),
+  note: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64_000)
+    .optional()
+    .describe('An internal note to add in the same change, e.g. why the ticket is escalated. Only agents see it.'),
+  addCcs: ccListSchema.optional().describe('Add these people as CCs (user ids or emails): they get the public replies by email. Needs newRecipient.'),
+  removeCcs: ccListSchema.optional().describe('Remove these CCs (user ids or emails).'),
+  addFollowers: ccListSchema.optional().describe('Add these agents as followers (user ids or emails): they are told about updates.'),
+  removeFollowers: ccListSchema.optional().describe('Remove these followers (user ids or emails).'),
+};
+
+/** What update_ticket adds to a change: an internal note, CCs and followers. */
+type TicketExtras = {
+  note?: string;
+  addCcs?: string[];
+  removeCcs?: string[];
+  addFollowers?: string[];
+  removeFollowers?: string[];
 };
 
 type TicketChange = {
@@ -559,15 +594,32 @@ export function ticketChange(input: TicketChange): Record<string, unknown> {
   return ticket;
 }
 
-export async function updateTicket(client: UpstreamClient, input: TicketChange & { ticketId: string }) {
-  const ticket = ticketChange(input);
-  // A new requester gets the ticket's public replies by email.
-  if (input.requesterId && input.newRecipient !== true) throw new Error(NEW_RECIPIENT_NEEDED);
-  // The person must be an agent in Zendesk who may see and change the ticket; the change itself is recorded as the
-  // connected user (a ticket update has no author field without a comment).
+/**
+ * Change a ticket, and in the same change, when asked: add an internal note (escalate with the reason in one call),
+ * and add or remove CCs and followers.
+ */
+export async function updateTicket(client: UpstreamClient, input: TicketChange & TicketExtras & { ticketId: string }) {
+  const ccs = [...peopleChanges(input.addCcs, 'put'), ...peopleChanges(input.removeCcs, 'delete')];
+  const followers = [...peopleChanges(input.addFollowers, 'put'), ...peopleChanges(input.removeFollowers, 'delete')];
+  const extras = input.note !== undefined || ccs.length > 0 || followers.length > 0;
+  let ticket: Record<string, unknown>;
+  try {
+    ticket = ticketChange(input);
+  } catch (error) {
+    if (!extras) throw error;
+    ticket = {};
+  }
+  const editsFields = Object.keys(ticket).length > 0 || ccs.length > 0 || followers.length > 0;
+  // A new requester and a new CC get the ticket's public replies by email.
+  if ((input.requesterId || input.addCcs?.length) && input.newRecipient !== true) throw new Error(NEW_RECIPIENT_NEEDED);
+  // The person must be an agent in Zendesk who may see and change the ticket. The note is theirs; other changes are
+  // recorded as the connected user (a ticket update has no author field without a comment).
   const person = await actingPerson(client);
   if (isRestricted(person)) await ticketForPerson(client, person, ticketPath(input.ticketId));
-  await assertPersonMay(client, person, { ticketEditing: true });
+  await assertPersonMay(client, person, { ticketEditing: editsFields });
+  if (ccs.length) ticket.email_ccs = ccs;
+  if (followers.length) ticket.followers = followers;
+  if (input.note !== undefined) ticket.comment = { body: input.note, public: false, ...(person ? { author_id: person.id } : {}) };
   return changedTicket(await client.put(ticketPath(input.ticketId), { ticket }));
 }
 
