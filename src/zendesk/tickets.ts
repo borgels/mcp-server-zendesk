@@ -49,6 +49,21 @@ export const customFieldsSchema = z
   )
   .max(50);
 
+/**
+ * The explicit yes to email someone who is not already on the ticket. A model reading text from a ticket or an email
+ * could be led to send a message somewhere it should not go; this field is the person's own decision, and it is
+ * written to the audit.
+ */
+export const newRecipientSchema = z
+  .literal(true)
+  .optional()
+  .describe(
+    'Set to true only when the person asked for it: the change emails, or makes a recipient of, someone who is not yet on the ticket (a public first message to a requester, a new requester). Recorded in the audit.',
+  );
+
+export const NEW_RECIPIENT_NEEDED =
+  'This would email someone who is not yet on the ticket. Give newRecipient: true only when the person asked for exactly that; nothing was sent.';
+
 const pageSchema = z.number().int().min(1).max(100).optional().describe('Page, from 1 (default 1).');
 const perPageSchema = z.number().int().min(1).max(100).optional().describe('Results per page, 1-100 (default 25).');
 
@@ -382,7 +397,10 @@ export const createTicketShape = {
   public: z
     .boolean()
     .optional()
-    .describe('Whether the first message is visible to the requester (default true). false makes it an internal note.'),
+    .describe(
+      'true: the first message is visible to the requester, and Zendesk emails it to them. Default false: an internal note only agents see. Make it public only when the person asked for the message to go to the customer.',
+    ),
+  newRecipient: newRecipientSchema,
   requesterEmail: z.email().max(254).optional().describe("Requester's email. A new customer is created when none has it."),
   requesterName: z.string().trim().min(1).max(200).optional().describe('Name for a new requester.'),
   requesterId: idSchema.optional().describe("Requester's user id (instead of the email)."),
@@ -402,6 +420,7 @@ type CreateTicketInput = {
   body: string;
   html?: boolean;
   public?: boolean;
+  newRecipient?: true;
   requesterEmail?: string;
   requesterName?: string;
   requesterId?: string;
@@ -420,7 +439,9 @@ export async function createTicket(client: UpstreamClient, input: CreateTicketIn
   if (input.requesterEmail && input.requesterId) {
     throw new Error('Give the requester as an email or as a user id, not both.');
   }
-  const isPublic = input.public ?? true;
+  // Internal unless the caller says public: a public first message is emailed to the requester.
+  const isPublic = input.public === true;
+  if (isPublic && (input.requesterEmail || input.requesterId) && input.newRecipient !== true) throw new Error(NEW_RECIPIENT_NEEDED);
   const person = await actingPerson(client);
   await assertPersonMay(client, person, { publicComment: isPublic });
   const actor = person?.id;
@@ -497,7 +518,8 @@ export const updateTicketShape = {
   type: ticketType.optional(),
   subject: z.string().trim().min(1).max(250).optional().describe('New subject.'),
   organizationId: idSchema.optional().describe('Organization id.'),
-  requesterId: idSchema.optional().describe("New requester's user id."),
+  requesterId: idSchema.optional().describe("New requester's user id. Public replies then go to them: needs newRecipient."),
+  newRecipient: newRecipientSchema,
   customFields: customFieldsSchema.optional().describe('Custom field values to set.'),
   dueAt: z.union([z.iso.datetime({ offset: true }), z.null()]).optional().describe('Due date for a task (ISO 8601), or null to clear it.'),
 };
@@ -515,6 +537,7 @@ type TicketChange = {
   requesterId?: string;
   customFields?: Array<{ id: string; value: unknown }>;
   dueAt?: string | null;
+  newRecipient?: true;
 };
 
 /** The ticket fields of a change, as Zendesk names them. Throws when the change has none. */
@@ -538,6 +561,8 @@ export function ticketChange(input: TicketChange): Record<string, unknown> {
 
 export async function updateTicket(client: UpstreamClient, input: TicketChange & { ticketId: string }) {
   const ticket = ticketChange(input);
+  // A new requester gets the ticket's public replies by email.
+  if (input.requesterId && input.newRecipient !== true) throw new Error(NEW_RECIPIENT_NEEDED);
   // The person must be an agent in Zendesk who may see and change the ticket; the change itself is recorded as the
   // connected user (a ticket update has no author field without a comment).
   const person = await actingPerson(client);
@@ -549,6 +574,8 @@ export async function updateTicket(client: UpstreamClient, input: TicketChange &
 export const ticketChangeRow = z.strictObject({ ticketId: idSchema.describe('Ticket id.'), ...ticketChangeFields });
 
 export const UPDATE_TICKETS_MAX = 100;
+/** At most this many rows of one call may change status: a status change can make Zendesk email the customer. */
+export const UPDATE_TICKETS_STATUS_MAX = 25;
 
 const describeError = (error: unknown): string => redactInScope(formatUnknownError(error));
 
@@ -557,6 +584,12 @@ export async function updateTickets(
   client: UpstreamClient,
   input: { items: Array<TicketChange & { ticketId: string }> },
 ): Promise<BatchOutcome> {
+  const statusRows = input.items.filter(row => row.status !== undefined).length;
+  if (statusRows > UPDATE_TICKETS_STATUS_MAX) {
+    throw new Error(
+      `At most ${UPDATE_TICKETS_STATUS_MAX} rows of one call may change status, since a status change can email the customer (${statusRows} do); nothing was sent. Split the change into several calls.`,
+    );
+  }
   // The person is resolved once, before any row: a refusal sends nothing.
   const person = await actingPerson(client);
   await assertPersonMay(client, person, { ticketEditing: true });
@@ -637,7 +670,8 @@ function macroPreview(result: { ticket: Record<string, unknown>; comment: Record
   const body = text(result.comment.body) ?? text(result.comment.scoped_body);
   return {
     changes: nestedFailuresAsStatus(changes),
-    comment: body === null ? null : { body, public: typeof result.comment.public === 'boolean' ? result.comment.public : null },
+    // As apply_macro sends it: public only when the macro makes it public.
+    comment: body === null ? null : { body, public: result.comment.public === true },
   };
 }
 
@@ -674,7 +708,8 @@ export async function applyMacro(client: UpstreamClient, input: { ticketId: stri
   if (htmlBody !== null || body !== null) {
     ticket.comment = {
       ...(htmlBody !== null ? { html_body: htmlBody } : { body }),
-      public: result.comment.public !== false,
+      // Internal unless the macro itself makes the reply public: a public reply is emailed to the requester.
+      public: result.comment.public === true,
       ...(actor !== undefined ? { author_id: actor } : {}),
     };
   }
@@ -707,9 +742,28 @@ function toJob(answer: unknown) {
   };
 }
 
+export const DIFFERENT_REQUESTERS =
+  'These tickets have different requesters, and merging them shows one customer\'s conversation to another. Give allowDifferentRequesters: true only when the person asked for exactly that; nothing was changed.';
+
+/** Refuses a merge of tickets from different requesters unless the caller allows it; reads them in one request. */
+async function assertSameRequester(client: UpstreamClient, ids: string[]): Promise<void> {
+  const answer = record(await client.get('/tickets/show_many', { ids: ids.join(',') }));
+  const found = list(answer.tickets).map(record);
+  const requesters = new Set(found.map(ticket => idText(ticket.requester_id)));
+  if (found.length !== ids.length || requesters.has(null)) throw new Error('Not every ticket could be read; nothing was changed.');
+  if (requesters.size > 1) throw new Error(DIFFERENT_REQUESTERS);
+}
+
 export async function mergeTickets(
   client: UpstreamClient,
-  input: { targetTicketId: string; sourceTicketIds: string[]; targetComment?: string; sourceComment?: string; commentsPublic?: boolean },
+  input: {
+    targetTicketId: string;
+    sourceTicketIds: string[];
+    targetComment?: string;
+    sourceComment?: string;
+    commentsPublic?: boolean;
+    allowDifferentRequesters?: true;
+  },
 ) {
   if (input.sourceTicketIds.includes(input.targetTicketId)) throw new Error('A ticket cannot be merged into itself.');
   if (new Set(input.sourceTicketIds).size !== input.sourceTicketIds.length) throw new Error('A source ticket is named twice.');
@@ -721,6 +775,7 @@ export async function mergeTickets(
     for (const id of [input.targetTicketId, ...input.sourceTicketIds]) await ticketForPerson(client, person, ticketPath(id));
   }
   await assertPersonMay(client, person, { merge: true, publicComment: isPublic });
+  if (input.allowDifferentRequesters !== true) await assertSameRequester(client, [input.targetTicketId, ...input.sourceTicketIds]);
   const answer = await client.post(`${ticketPath(input.targetTicketId)}/merge`, {
     ids: input.sourceTicketIds.map(idNumber),
     ...(input.targetComment ? { target_comment: input.targetComment } : {}),

@@ -22,6 +22,7 @@ import {
   viewListShape,
 } from '../zendesk/form.js';
 import {
+  accessChangeSchema,
   CREATE_ORGANIZATIONS_MAX,
   createOrganization,
   createOrganizations,
@@ -59,6 +60,7 @@ import {
   searchTicketsShape,
   ticketChangeRow,
   UPDATE_TICKETS_MAX,
+  UPDATE_TICKETS_STATUS_MAX,
   updateTicket,
   updateTicketShape,
   updateTickets,
@@ -460,7 +462,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     name: 'zendesk_create_ticket',
     title: 'Create Ticket (Zendesk)',
     description:
-      'Create a ticket, for example from a phone call or on behalf of a customer. A new requester email creates the customer. Requires write access on this instance; confirm with the user before creating.',
+      'Create a ticket, for example from a phone call or on behalf of a customer. A new requester email creates the customer. The first message is an internal note unless public is true; a public first message to a requester also needs newRecipient: true. Requires write access on this instance; confirm with the user before creating.',
     inputShape: createTicketShape,
     annotations: APPEND_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
@@ -474,9 +476,10 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     name: 'zendesk_reply_ticket',
     title: 'Reply to Ticket (Zendesk)',
     description:
-      'Add a public reply (Zendesk emails it to the requester) or an internal note to a ticket, optionally setting the status in the same change. Requires write access on this instance; confirm the text with the user before a public reply.',
+      'Add a public reply (Zendesk emails it to the requester and CCs; it cannot be taken back) or an internal note to a ticket, optionally setting the status in the same change. Requires write access on this instance; confirm the text with the user before a public reply.',
     inputShape: replyTicketShape,
-    annotations: APPEND_TOOL_ANNOTATIONS,
+    // Not only an append: a public reply is emailed and cannot be taken back, and the status can change with it.
+    annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Added the comment.',
     upstream: [...PERSON_WRITE_LOOKUPS, TICKET_READ, TICKET_CHANGE],
@@ -501,7 +504,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
   defineTool({
     name: 'zendesk_update_tickets',
     title: 'Update Tickets (Zendesk)',
-    description: `Change up to ${UPDATE_TICKETS_MAX} tickets in one call: status, priority, assignee, group and tags per row. Every row is checked before anything is sent; the answer has one outcome per row (ok, failed with the reason, or unknown: may have been changed). Repeat only rows that failed. Requires write access on this instance; confirm with the user before changing.`,
+    description: `Change up to ${UPDATE_TICKETS_MAX} tickets in one call: status, priority, assignee, group and tags per row. At most ${UPDATE_TICKETS_STATUS_MAX} rows may change status, since a status change can email the customer. Every row is checked before anything is sent; the answer has one outcome per row (ok, failed with the reason, or unknown: may have been changed). Repeat only rows that failed. Requires write access on this instance; confirm with the user before changing.`,
     inputShape: { items: batchItems(ticketChangeRow, UPDATE_TICKETS_MAX) },
     outputShape: batchOutputShape(),
     annotations: WRITE_TOOL_ANNOTATIONS,
@@ -517,7 +520,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     name: 'zendesk_apply_macro',
     title: 'Apply Macro (Zendesk)',
     description:
-      "Apply a macro to a ticket: its field changes and its reply, as Zendesk's own preview gives them. A macro with a public reply emails the requester. When acting for a person, a macro that refers to the current user is refused (apply it in Zendesk). Requires write access on this instance; preview it and confirm with the user first.",
+      "Apply a macro to a ticket: its field changes and its reply, as Zendesk's own preview gives them. The reply is an internal note unless the macro itself makes it public; a public reply emails the requester. When acting for a person, a macro that refers to the current user is refused (apply it in Zendesk). Requires write access on this instance; preview it and confirm with the user first.",
     inputShape: { ticketId: idSchema.describe('Ticket id.'), macroId: idSchema.describe('Macro id.') },
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
@@ -537,13 +540,19 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     name: 'zendesk_merge_tickets',
     title: 'Merge Tickets (Zendesk)',
     description:
-      'Merge up to 5 tickets into one: the sources are closed with a comment and their conversation is linked into the target. Zendesk writes the merge comments as the connected user. It cannot be undone. Answers a job id (zendesk_get_job_status). Requires write access on this instance; confirm with the user first.',
+      'Merge up to 5 tickets into one: the sources are closed with a comment and their conversation is linked into the target. Tickets from different requesters are refused unless allowDifferentRequesters is true. Zendesk writes the merge comments as the connected user. It cannot be undone. Answers a job id (zendesk_get_job_status). Requires write access on this instance; confirm with the user first.',
     inputShape: {
       targetTicketId: idSchema.describe('The ticket to keep.'),
       sourceTicketIds: z.array(idSchema).min(1).max(5).describe('The tickets to merge into it.'),
       targetComment: z.string().trim().max(10_000).optional().describe('Comment on the target (Zendesk writes one if left out).'),
       sourceComment: z.string().trim().max(10_000).optional().describe('Comment on each source (Zendesk writes one if left out).'),
       commentsPublic: z.boolean().optional().describe('Whether the comments are public (default false: internal notes).'),
+      allowDifferentRequesters: z
+        .literal(true)
+        .optional()
+        .describe(
+          "Set to true only when the person asked for it: merge tickets whose requesters differ, which shows one customer's conversation to another. Recorded in the audit.",
+        ),
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
@@ -551,6 +560,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     upstream: [
       ...PERSON_WRITE_LOOKUPS,
       { access: 'read', method: 'GET', path: '/tickets/{ticketId}' },
+      { access: 'read', method: 'GET', path: '/tickets/show_many' },
       { access: 'write', method: 'POST', path: '/tickets/{targetTicketId}/merge' },
     ],
     // Merging tickets is none of the business functions (src/functions.ts).
@@ -566,6 +576,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
       ...optional(userFieldsShape),
       name: userFieldsShape.name.describe('Name.'),
       email: z.email().max(254).optional().describe('Email.'),
+      allowAccessChange: accessChangeSchema,
     },
     annotations: APPEND_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
@@ -580,7 +591,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     title: 'Update Customer (Zendesk)',
     description:
       "Change a customer's (end user's) name, phone, organization, notes, details, tags, external id or custom fields. Agents and administrators are refused. Requires write access on this instance; confirm with the user before changing.",
-    inputShape: { userId: idSchema.describe('User id of the customer.'), ...optional(userFieldsShape) },
+    inputShape: { userId: idSchema.describe('User id of the customer.'), ...optional(userFieldsShape), allowAccessChange: accessChangeSchema },
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Updated customer.',
@@ -597,7 +608,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     name: 'zendesk_create_organization',
     title: 'Create Organization (Zendesk)',
     description: 'Create a customer organization. Requires write access on this instance; confirm with the user before creating.',
-    inputShape: { name: z.string().trim().min(1).max(200).describe('Name.'), ...optional(organizationFieldsShape) },
+    inputShape: { name: z.string().trim().min(1).max(200).describe('Name.'), ...optional(organizationFieldsShape), allowAccessChange: accessChangeSchema },
     annotations: APPEND_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Created organization.',
@@ -612,7 +623,11 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     description: `Create up to ${CREATE_ORGANIZATIONS_MAX} customer organizations in one call, for example from a customer list. Every row is checked before anything is sent; the answer has one outcome per row (ok, failed with the reason, or unknown: may have been created). Repeat only rows that failed. Requires write access on this instance; confirm with the user before creating.`,
     inputShape: {
       items: batchItems(
-        z.strictObject({ name: z.string().trim().min(1).max(200).describe('Name.'), ...optional(organizationFieldsShape) }),
+        z.strictObject({
+          name: z.string().trim().min(1).max(200).describe('Name.'),
+          ...optional(organizationFieldsShape),
+          allowAccessChange: accessChangeSchema,
+        }),
         CREATE_ORGANIZATIONS_MAX,
       ),
     },
@@ -635,6 +650,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
       organizationId: idSchema.describe('Organization id.'),
       name: z.string().trim().min(1).max(200).optional().describe('New name.'),
       ...optional(organizationFieldsShape),
+      allowAccessChange: accessChangeSchema,
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,

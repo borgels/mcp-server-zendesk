@@ -77,10 +77,25 @@ export async function getUser(client: UpstreamClient, input: { userId: string; i
   return { user, tickets };
 }
 
+/**
+ * The explicit yes to change which tickets customers can see: a customer's organization, or an organization's email
+ * domains (everyone with an address on the domain joins it). A model reading text from a ticket could be led to give
+ * an outsider access to an organization's tickets; this field is the person's own decision, written to the audit.
+ */
+export const accessChangeSchema = z
+  .literal(true)
+  .optional()
+  .describe(
+    "Set to true only when the person asked for it: the change sets a customer's organization or an organization's email domains, which decides whose tickets customers can see. Recorded in the audit.",
+  );
+
+export const ACCESS_CHANGE_NEEDED =
+  "This changes which tickets customers can see (a customer's organization or an organization's email domains). Give allowAccessChange: true only when the person asked for exactly that; nothing was changed.";
+
 export const userFieldsShape = {
   name: z.string().trim().min(1).max(200),
   phone: z.string().trim().max(50),
-  organizationId: idSchema.describe('Default organization id.'),
+  organizationId: idSchema.describe("Default organization id: the customer can see that organization's shared tickets. Needs allowAccessChange."),
   notes: z.string().max(10_000).describe('Notes about the customer, only agents see them.'),
   details: z.string().max(10_000).describe('Details, such as an address.'),
   tags: z.array(tagSchema).max(50).describe('Tags (replaces the existing tags).'),
@@ -89,6 +104,7 @@ export const userFieldsShape = {
 };
 
 type UserFields = {
+  allowAccessChange?: true;
   name?: string;
   phone?: string;
   organizationId?: string;
@@ -114,6 +130,7 @@ function userBody(input: UserFields): Record<string, unknown> {
 
 /** A customer (end user). Agents and administrators are made in Zendesk itself: the role is always end-user. */
 export async function createUser(client: UpstreamClient, input: UserFields & { name: string; email?: string }) {
+  if (input.organizationId !== undefined && input.allowAccessChange !== true) throw new Error(ACCESS_CHANGE_NEEDED);
   const user = { ...userBody(input), ...(input.email ? { email: input.email } : {}), role: 'end-user' };
   const person = await actingPerson(client);
   await assertPersonMay(client, person, { endUser: { organizationId: input.organizationId ?? null } });
@@ -127,6 +144,7 @@ export const NOT_A_CUSTOMER =
 export async function updateUser(client: UpstreamClient, input: UserFields & { userId: string }) {
   const user = userBody(input);
   if (Object.keys(user).length === 0) throw new Error('Nothing to change: give at least one field.');
+  if (input.organizationId !== undefined && input.allowAccessChange !== true) throw new Error(ACCESS_CHANGE_NEEDED);
   const person = await actingPerson(client);
   const current = record(record(await client.get(userPath(input.userId))).user);
   if (current.role !== 'end-user') throw new Error(NOT_A_CUSTOMER);
@@ -169,7 +187,7 @@ export const organizationFieldsShape = {
   domainNames: z
     .array(z.string().trim().toLowerCase().regex(/^[a-z0-9.-]+\.[a-z]{2,}$/, 'a domain such as example.com'))
     .max(50)
-    .describe('Email domains whose new users join this organization (replaces the existing list).'),
+    .describe('Email domains whose new users join this organization and can see its shared tickets (replaces the existing list). Needs allowAccessChange.'),
   tags: z.array(tagSchema).max(50).describe('Tags (replaces the existing tags).'),
   groupId: idSchema.describe("Group that gets the organization's new tickets."),
   externalId: z.string().trim().max(200).describe("The organization's id in another system."),
@@ -177,6 +195,7 @@ export const organizationFieldsShape = {
 };
 
 type OrganizationFields = {
+  allowAccessChange?: true;
   name?: string;
   notes?: string;
   details?: string;
@@ -188,6 +207,7 @@ type OrganizationFields = {
 };
 
 function organizationBody(input: OrganizationFields): Record<string, unknown> {
+  if (input.domainNames !== undefined && input.allowAccessChange !== true) throw new Error(ACCESS_CHANGE_NEEDED);
   const organization: Record<string, unknown> = {};
   if (input.name !== undefined) organization.name = input.name;
   if (input.notes !== undefined) organization.notes = input.notes;
@@ -205,6 +225,7 @@ function organizationBody(input: OrganizationFields): Record<string, unknown> {
  * create answers with the whole record.
  */
 export async function createOrganization(client: UpstreamClient, input: OrganizationFields & { name: string }) {
+  organizationBody(input);
   await assertPersonMay(client, await actingPerson(client), { organizations: true });
   return postOrganization(client, input);
 }
@@ -226,7 +247,11 @@ export async function createOrganizations(
   return runBatch(input.items, {
     // Zendesk refuses a second organization with the same name; two rows with one name would fail half-way.
     check: (row, index) =>
-      input.items.findIndex(other => key(other.name) === key(row.name)) !== index ? 'the same name as an earlier row' : undefined,
+      input.items.findIndex(other => key(other.name) === key(row.name)) !== index
+        ? 'the same name as an earlier row'
+        : row.domainNames !== undefined && row.allowAccessChange !== true
+          ? 'email domains need allowAccessChange: true'
+          : undefined,
     sendOne: row => rowWrite(postOrganization(client, row)),
     describeError: (error: unknown) => redactInScope(formatUnknownError(error)),
   });
