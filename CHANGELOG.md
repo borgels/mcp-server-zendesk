@@ -9,7 +9,8 @@
   60 seconds of expiring and once after a 401 (the request is then sent once
   more). Zendesk's new refresh token is handed to `onRefreshToken` and awaited
   before the new access token is used; if it throws, nothing is sent. One
-  renewal at a time per instance. All of these secrets are redacted like
+  renewal at a time per instance. With OAuth the address must be on
+  `zendesk.com` (or loopback), even when custom base URLs are allowed. All of these secrets are redacted like
   `apiKey`, and a refused renewal says that the connection must be renewed,
   without Zendesk's text.
 

@@ -123,6 +123,9 @@ const TOKEN_PATH = '/oauth/tokens';
 /** The error when the host could not keep the refresh token Zendesk rotated to. Nothing was sent to the API. */
 export const REFRESH_NOT_KEPT =
   'Refused: the new refresh token from Zendesk could not be kept by the host, so nothing was sent to Zendesk. Retry the call.';
+/** With OAuth the address must be Zendesk's own: the client secret is never sent anywhere else. */
+const OAUTH_HOST_REFUSED =
+  'With OAuth the address must be https://{subdomain}.zendesk.com: the client secret and refresh token are sent to no other host.';
 /** Access tokens replaced by a renewal that stay redacted (an error in flight may still hold one). */
 const RETIRED_TOKENS_KEPT = 2;
 
@@ -220,6 +223,7 @@ export class ZendeskClient implements UpstreamClient {
   private refreshToken?: string;
   private access?: { token: string; expiresAt: number };
   private readonly retired: string[] = [];
+  private readonly retiredRefreshTokens: string[] = [];
   private pendingToken?: Promise<string>;
   private readonly now: () => number;
   readonly baseUrl?: string;
@@ -263,10 +267,17 @@ export class ZendeskClient implements UpstreamClient {
       options.baseUrl ?? (subdomain !== undefined ? zendeskBaseUrl(subdomain) : readEnvString('ZENDESK_BASE_URL', credentialEnv));
     if (baseUrl !== undefined) {
       this.baseUrl = trimTrailingSlash(baseUrl);
-      assertSafeBaseUrl(
-        this.baseUrl,
-        options.allowCustomBaseUrl ?? readEnvBoolean('ZENDESK_ALLOW_CUSTOM_BASE_URL', false),
-      );
+      // With OAuth the client secret and refresh token go to the base URL's host: only ever Zendesk's (or loopback for
+      // local mocks), whatever allowCustomBaseUrl or the environment says.
+      if (oauth) {
+        try {
+          assertSafeBaseUrl(this.baseUrl, false);
+        } catch {
+          throw new ConfigError(OAUTH_HOST_REFUSED);
+        }
+      } else {
+        assertSafeBaseUrl(this.baseUrl, options.allowCustomBaseUrl ?? readEnvBoolean('ZENDESK_ALLOW_CUSTOM_BASE_URL', false));
+      }
     }
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = intOption('timeoutMs', options.timeoutMs, 'ZENDESK_TIMEOUT_MS', 30_000, 1, MAX_TIMER_MS);
@@ -385,7 +396,14 @@ export class ZendeskClient implements UpstreamClient {
     if (!this.baseUrl) {
       throw new Error('Missing ZENDESK_SUBDOMAIN. Set it in the MCP server environment.');
     }
-    return `${new URL(this.baseUrl).origin}${TOKEN_PATH}`;
+    const url = new URL(TOKEN_PATH, new URL(this.baseUrl).origin);
+    // Checked again where it is used: the token request goes to Zendesk (or loopback for local mocks) only.
+    try {
+      assertSafeBaseUrl(url.origin, false);
+    } catch {
+      throw new ConfigError(OAUTH_HOST_REFUSED);
+    }
+    return url.toString();
   }
 
   /** The access token in use, renewed when it is about to expire. One renewal at a time per client. */
@@ -402,6 +420,14 @@ export class ZendeskClient implements UpstreamClient {
     if (this.access?.token === token) {
       this.access = undefined;
       this.retire(token);
+    }
+  }
+
+  /** A replaced refresh token stays redacted for RETIRED_TOKENS_KEPT renewals; older ones are let go. */
+  private retireRefreshToken(token: string): void {
+    this.retiredRefreshTokens.push(token);
+    while (this.retiredRefreshTokens.length > RETIRED_TOKENS_KEPT) {
+      this.redactor.removeSecret(this.retiredRefreshTokens.shift() as string);
     }
   }
 
@@ -471,7 +497,10 @@ export class ZendeskClient implements UpstreamClient {
       // Zendesk rotates refresh tokens and the old one stops working: the new one is used from now on, and both stay
       // redacted.
       this.redactor.addSecret(rotated);
+      const replaced = this.refreshToken;
       this.refreshToken = rotated;
+      // The replaced refresh token no longer works; it stays redacted for two renewals and is then let go.
+      if (replaced) this.retireRefreshToken(replaced);
       // The host keeps the new token before anything is sent with the new access token. A host that cannot keep it
       // gets an error, nothing is sent, and the access token is not taken into use, so the next call renews with the
       // token kept here and offers the newer one.
@@ -479,6 +508,8 @@ export class ZendeskClient implements UpstreamClient {
         try {
           await oauth.onRefreshToken(rotated);
         } catch {
+          // The access token just issued is never used; it is let go like a replaced one.
+          this.retire(token);
           throw new Error(REFRESH_NOT_KEPT);
         }
       }

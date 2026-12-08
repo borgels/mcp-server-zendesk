@@ -343,3 +343,44 @@ describe('gateway OAuth with a refresh token', () => {
     }
   });
 });
+
+describe('gateway OAuth: the token endpoint stays on Zendesk', () => {
+  it('refuses another host even when custom base URLs are allowed, and sends nothing', () => {
+    process.env.ZENDESK_ALLOW_CUSTOM_BASE_URL = 'true';
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    const base = { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, refreshToken: REFRESH_1, fetchImpl };
+    for (const options of [
+      { ...base, baseUrl: 'https://other.example/api/v2', allowCustomBaseUrl: true },
+      { ...base, baseUrl: 'https://other.example/api/v2', allowCustomBaseUrl: true, policy: {} },
+      { ...base, baseUrl: 'https://other.example/api/v2' },
+      { ...base, baseUrl: 'http://acme.zendesk.com/api/v2', allowCustomBaseUrl: true },
+    ]) {
+      expect(() => createZendeskGateway(options as never), options.baseUrl).toThrow(/sent to no other host/);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('lets go of replaced refresh tokens after two renewals, and keeps the current ones redacted', async () => {
+    const extra = ['rt4-Gz5Hy2Kd8Wq1Nx6Vb', 'rt5-Mf3Tc9Ls4Rp7Ej2Ao']; // gitleaks:allow
+    let now = 0;
+    const { fetchImpl } = fakeZendesk({
+      tokens: [REFRESH_2, REFRESH_3, ...extra].map((refresh_token, i) => ({
+        access_token: `${ACCESS_1}-${i}`,
+        refresh_token,
+        expires_in: 120,
+      })),
+      valid: [0, 1, 2, 3].map(i => `${ACCESS_1}-${i}`),
+      api: () => json({ ticket: { id: 101, subject: `${REFRESH_1} ${extra[1]}` } }),
+    });
+    const gw = oauthGateway(fetchImpl, { now: () => now });
+    let last: unknown;
+    for (let i = 0; i < 4; i += 1) {
+      last = await gw.callTool('get_ticket', { ticketId: '101' });
+      now += 120_000;
+    }
+    const text = allText(last);
+    // REFRESH_1 was replaced four renewals ago and is no longer redacted; the current refresh token is.
+    expect(text).toContain(REFRESH_1);
+    expect(text).not.toContain(extra[1]);
+  });
+});

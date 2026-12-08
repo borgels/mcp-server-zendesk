@@ -493,6 +493,7 @@ export const FIXED_CORPUS: readonly string[] = [
   "Whether the first message is visible to the requester (default true). false makes it an internal note.",
   "Whether the user is suspended.",
   "Who am I (Zendesk)",
+  "With OAuth the address must be https://{subdomain}.zendesk.com: the client secret and refresh token are sent to no other host.",
   "Withheld: the answer held text that matches the key of this instance.",
   "Withheld: the answer held text that matches the key of this instance. This was a batch: its rows may have been carried out, so check them in the system before repeating any of them.",
   "Words in the title.",
