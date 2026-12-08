@@ -15,7 +15,7 @@
  *   the gateway answers with `actAsRefused` and a fixed text. A change is
  *   never made as the key's own user instead.
  * - **Reads are the server's choice, written down per system.** A read may go
- *   as the key's own user when that is harmless; the server's README says
+ *   as the key's own user when that is harmless; the server's docs/embedding.md says
  *   which.
  * - **The server adds the email nowhere.** It is only sent upstream to find
  *   the user. The server never writes it to its audit (the audit has the
