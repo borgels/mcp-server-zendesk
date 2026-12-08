@@ -11,7 +11,7 @@ import { assertAuditLogWritable, auditTarget, newRequestId, writeAuditEvent } fr
 import { readOnlyClient, type UpstreamClient } from '../zendesk/client.js';
 import type { ActAs } from '../act-as.js';
 import { formatUnknownError, type SecretRedactor } from '../errors.js';
-import { ACT_AS_LOOKUP } from '../zendesk/acting.js';
+import { PERSON_READ_LOOKUPS, PERSON_WRITE_LOOKUPS } from '../zendesk/acting.js';
 import {
   idSchema,
   organizationSummaryShape,
@@ -160,6 +160,8 @@ const optional = <T extends Record<string, z.ZodType>>(shape: T) =>
   Object.fromEntries(Object.entries(shape).map(([key, schema]) => [key, schema.optional()])) as { [K in keyof T]: z.ZodOptional<T[K]> };
 
 const TICKET_CHANGE = { access: 'write', method: 'PUT', path: '/tickets/{ticketId}' } as const;
+/** Read before a call for a person who sees only some tickets, to check they may see this one. */
+const TICKET_READ = { access: 'read', method: 'GET', path: '/tickets/{ticketId}' } as const;
 
 export const ZENDESK_TOOLS: ToolDefinition[] = [
   // -------------------------------------------------------------------------------------------- reading
@@ -185,7 +187,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Searched tickets.',
-    upstream: [{ access: 'read', method: 'GET', path: '/search' }],
+    upstream: [...PERSON_READ_LOOKUPS, { access: 'read', method: 'GET', path: '/search' }],
     functions: [],
     handler: async (client, input) => searchTickets(client, input),
   }),
@@ -203,6 +205,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     returnsUpstreamContent: true,
     summary: 'Fetched ticket.',
     upstream: [
+      ...PERSON_READ_LOOKUPS,
       { access: 'read', method: 'GET', path: '/tickets/{ticketId}' },
       { access: 'read', method: 'GET', path: '/tickets/{ticketId}/comments' },
     ],
@@ -217,7 +220,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Fetched ticket metrics.',
-    upstream: [{ access: 'read', method: 'GET', path: '/tickets/{ticketId}/metrics' }],
+    upstream: [...PERSON_READ_LOOKUPS, TICKET_READ, { access: 'read', method: 'GET', path: '/tickets/{ticketId}/metrics' }],
     functions: [],
     handler: async (client, input) => getTicketMetrics(client, input),
   }),
@@ -231,7 +234,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: false,
     summary: 'Counted the queue.',
-    upstream: [{ access: 'read', method: 'GET', path: '/search/count' }],
+    upstream: [...PERSON_READ_LOOKUPS, { access: 'read', method: 'GET', path: '/search/count' }],
     functions: [],
     handler: async (client, input) => queueOverview(client, input),
   }),
@@ -266,7 +269,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Fetched the tickets in the view.',
-    upstream: [{ access: 'read', method: 'GET', path: '/views/{viewId}/tickets' }],
+    upstream: [...PERSON_READ_LOOKUPS, { access: 'read', method: 'GET', path: '/views/{viewId}/tickets' }],
     functions: [],
     handler: async (client, input) => viewTickets(client, input),
   }),
@@ -285,7 +288,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Listed satisfaction ratings.',
-    upstream: [{ access: 'read', method: 'GET', path: '/satisfaction_ratings' }],
+    upstream: [...PERSON_READ_LOOKUPS, { access: 'read', method: 'GET', path: '/satisfaction_ratings' }],
     functions: [],
     handler: async (client, input) => satisfactionRatings(client, input),
   }),
@@ -322,6 +325,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     returnsUpstreamContent: true,
     summary: 'Fetched user.',
     upstream: [
+      ...PERSON_READ_LOOKUPS,
       { access: 'read', method: 'GET', path: '/users/{userId}' },
       { access: 'read', method: 'GET', path: '/users/{userId}/tickets/requested' },
     ],
@@ -362,6 +366,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     returnsUpstreamContent: true,
     summary: 'Fetched organization.',
     upstream: [
+      ...PERSON_READ_LOOKUPS,
       { access: 'read', method: 'GET', path: '/organizations/{organizationId}' },
       { access: 'read', method: 'GET', path: '/organizations/{organizationId}/tickets' },
     ],
@@ -406,7 +411,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Previewed macro.',
-    upstream: [{ access: 'read', method: 'GET', path: '/tickets/{ticketId}/macros/{macroId}/apply' }],
+    upstream: [...PERSON_READ_LOOKUPS, TICKET_READ, { access: 'read', method: 'GET', path: '/tickets/{ticketId}/macros/{macroId}/apply' }],
     functions: [],
     handler: async (client, input) => previewMacro(client, input),
   }),
@@ -460,7 +465,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: APPEND_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Created ticket.',
-    upstream: [ACT_AS_LOOKUP, { access: 'write', method: 'POST', path: '/tickets' }],
+    upstream: [...PERSON_WRITE_LOOKUPS, { access: 'write', method: 'POST', path: '/tickets' }],
     // Creating a ticket is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => createTicket(client, input),
@@ -474,7 +479,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: APPEND_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Added the comment.',
-    upstream: [ACT_AS_LOOKUP, TICKET_CHANGE],
+    upstream: [...PERSON_WRITE_LOOKUPS, TICKET_READ, TICKET_CHANGE],
     // A reply is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => replyTicket(client, input),
@@ -488,7 +493,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Updated ticket.',
-    upstream: [ACT_AS_LOOKUP, TICKET_CHANGE],
+    upstream: [...PERSON_WRITE_LOOKUPS, TICKET_READ, TICKET_CHANGE],
     // Changing a ticket is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => updateTicket(client, input),
@@ -502,7 +507,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Updated tickets.',
-    upstream: [ACT_AS_LOOKUP, TICKET_CHANGE],
+    upstream: [...PERSON_WRITE_LOOKUPS, TICKET_READ, TICKET_CHANGE],
     batch: { maxItems: UPDATE_TICKETS_MAX, itemLogFields: ['ticketId', 'status', 'priority', 'assigneeId', 'groupId'] },
     // Changing tickets is none of the business functions (src/functions.ts).
     functions: [],
@@ -518,7 +523,8 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     returnsUpstreamContent: true,
     summary: 'Applied macro.',
     upstream: [
-      ACT_AS_LOOKUP,
+      ...PERSON_WRITE_LOOKUPS,
+      TICKET_READ,
       { access: 'read', method: 'GET', path: '/macros/{macroId}' },
       { access: 'read', method: 'GET', path: '/tickets/{ticketId}/macros/{macroId}/apply' },
       TICKET_CHANGE,
@@ -542,7 +548,11 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Started the merge.',
-    upstream: [ACT_AS_LOOKUP, { access: 'write', method: 'POST', path: '/tickets/{targetTicketId}/merge' }],
+    upstream: [
+      ...PERSON_WRITE_LOOKUPS,
+      { access: 'read', method: 'GET', path: '/tickets/{ticketId}' },
+      { access: 'write', method: 'POST', path: '/tickets/{targetTicketId}/merge' },
+    ],
     // Merging tickets is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => mergeTickets(client, input),
@@ -560,7 +570,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: APPEND_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Created customer.',
-    upstream: [ACT_AS_LOOKUP, { access: 'write', method: 'POST', path: '/users' }],
+    upstream: [...PERSON_WRITE_LOOKUPS, { access: 'write', method: 'POST', path: '/users' }],
     // A customer (end user) is not a user with rights in the system: none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => createUser(client, input),
@@ -575,7 +585,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     returnsUpstreamContent: true,
     summary: 'Updated customer.',
     upstream: [
-      ACT_AS_LOOKUP,
+      ...PERSON_WRITE_LOOKUPS,
       { access: 'read', method: 'GET', path: '/users/{userId}' },
       { access: 'write', method: 'PUT', path: '/users/{userId}' },
     ],
@@ -591,7 +601,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: APPEND_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Created organization.',
-    upstream: [ACT_AS_LOOKUP, { access: 'write', method: 'POST', path: '/organizations' }],
+    upstream: [...PERSON_WRITE_LOOKUPS, { access: 'write', method: 'POST', path: '/organizations' }],
     // Creating an organization is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => createOrganization(client, input),
@@ -610,7 +620,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: APPEND_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Created organizations.',
-    upstream: [ACT_AS_LOOKUP, { access: 'write', method: 'POST', path: '/organizations' }],
+    upstream: [...PERSON_WRITE_LOOKUPS, { access: 'write', method: 'POST', path: '/organizations' }],
     batch: { maxItems: CREATE_ORGANIZATIONS_MAX, itemLogFields: [] },
     // Creating organizations is none of the business functions (src/functions.ts).
     functions: [],
@@ -629,7 +639,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Updated organization.',
-    upstream: [ACT_AS_LOOKUP, { access: 'write', method: 'PUT', path: '/organizations/{organizationId}' }],
+    upstream: [...PERSON_WRITE_LOOKUPS, { access: 'write', method: 'PUT', path: '/organizations/{organizationId}' }],
     // Changing an organization is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => updateOrganization(client, input),
