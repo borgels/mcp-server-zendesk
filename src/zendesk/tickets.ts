@@ -28,6 +28,7 @@ import {
   type TicketSummary,
 } from './form.js';
 import { redactInScope } from './policy.js';
+import { decodeUploads, uploadFiles, uploadsSchema, type UploadInput } from './attachments.js';
 
 /** Statuses a person can set. `new` is Zendesk's own, and `closed` follows from solved by Zendesk's automations. */
 export const settableStatus = z.enum(['open', 'pending', 'hold', 'solved']);
@@ -212,6 +213,9 @@ function toComment(value: unknown) {
         fileName: text(attachment.file_name),
         contentType: text(attachment.content_type),
         size: count(attachment.size),
+        // Show it with zendesk_show_attachment; the address is on Zendesk's own hosts.
+        contentUrl: text(attachment.content_url),
+        inline: attachment.inline === true,
       };
     }),
   };
@@ -425,6 +429,7 @@ export const createTicketShape = {
   ccs: ccListSchema
     .optional()
     .describe('People to CC (user ids or emails): Zendesk emails them the public replies. Needs newRecipient.'),
+  attachments: uploadsSchema.optional().describe('Files to attach to the first message (at most 5, 3 MB each).'),
 };
 
 type CreateTicketInput = {
@@ -446,6 +451,7 @@ type CreateTicketInput = {
   customFields?: Array<{ id: string; value: unknown }>;
   dueAt?: string;
   ccs?: string[];
+  attachments?: UploadInput[];
 };
 
 export async function createTicket(client: UpstreamClient, input: CreateTicketInput) {
@@ -456,6 +462,7 @@ export async function createTicket(client: UpstreamClient, input: CreateTicketIn
   const isPublic = input.public === true;
   if (isPublic && (input.requesterEmail || input.requesterId) && input.newRecipient !== true) throw new Error(NEW_RECIPIENT_NEEDED);
   if (input.ccs?.length && input.newRecipient !== true) throw new Error(NEW_RECIPIENT_NEEDED);
+  const files = decodeUploads(input.attachments);
   const person = await actingPerson(client);
   await assertPersonMay(client, person, { publicComment: isPublic });
   const actor = person?.id;
@@ -478,6 +485,9 @@ export async function createTicket(client: UpstreamClient, input: CreateTicketIn
   if (input.customFields) ticket.custom_fields = customFields(input.customFields);
   if (input.dueAt) ticket.due_at = input.dueAt;
   if (input.ccs?.length) ticket.email_ccs = peopleChanges(input.ccs, 'put');
+  // The files go up last, after every check: an upload nobody uses expires in Zendesk.
+  const token = await uploadFiles(client, files);
+  if (token) (ticket.comment as Record<string, unknown>).uploads = [token];
   return changedTicket(await client.post('/tickets', { ticket }));
 }
 
@@ -493,12 +503,14 @@ export const replyTicketShape = {
     .describe('true: a public reply, which Zendesk sends to the requester (and CCs) by email. false: an internal note only agents see.'),
   html: z.boolean().optional().describe('The body is HTML (default: plain text).'),
   status: settableStatus.optional().describe('Set the status in the same change, e.g. pending after asking the customer something.'),
+  attachments: uploadsSchema.optional().describe('Files to attach to the reply or note (at most 5, 3 MB each).'),
 };
 
 export async function replyTicket(
   client: UpstreamClient,
-  input: { ticketId: string; body: string; public: boolean; html?: boolean; status?: string },
+  input: { ticketId: string; body: string; public: boolean; html?: boolean; status?: string; attachments?: UploadInput[] },
 ) {
+  const files = decodeUploads(input.attachments);
   const person = await actingPerson(client);
   if (isRestricted(person)) await ticketForPerson(client, person, ticketPath(input.ticketId));
   await assertPersonMay(client, person, { publicComment: input.public, ticketEditing: input.status !== undefined });
@@ -511,6 +523,8 @@ export async function replyTicket(
     },
   };
   if (input.status) ticket.status = input.status;
+  const token = await uploadFiles(client, files);
+  if (token) (ticket.comment as Record<string, unknown>).uploads = [token];
   return changedTicket(await client.put(ticketPath(input.ticketId), { ticket }));
 }
 
