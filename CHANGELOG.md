@@ -7,6 +7,15 @@
   repository variable `NPM_PUBLISH` is `true`.
 - README quick start shows `ZENDESK_EMAIL` with an API token, and that changes
   need `ZENDESK_ENABLE_WRITES=true`.
+- Reading and changing as the person (`actAs`): `assignee: "me"` is the person,
+  and the server keeps the limits Zendesk puts on them. A person with a ticket
+  restriction (`assigned`, `requested`, `groups`, `organization`) sees and
+  changes only those tickets, in searches, counts, views, single tickets,
+  metrics, macro previews, a user's or organization's tickets, ratings and
+  every change. A person who may only write internal notes cannot send a
+  public reply. An agent's custom role is kept for ticket editing, merging,
+  public comments, customer profiles and organizations. Anything unknown or
+  unreadable refuses the call with a fixed text, and nothing is sent.
 
 ## 0.2.0
 
