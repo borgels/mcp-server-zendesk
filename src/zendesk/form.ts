@@ -52,6 +52,28 @@ export function list(value: unknown): unknown[] {
 }
 
 /** The next page number when Zendesk says there is one (`next_page` is a URL or null). */
+/** Pages read for a whole list (100 per page): at most this many items are listed. */
+export const LIST_PAGES = 10;
+
+/**
+ * Every item of a list Zendesk pages (100 per page, following `next_page`), up to LIST_PAGES pages. `complete` is
+ * false when there were more.
+ */
+export async function allPages(
+  client: { get<T>(path: string, query?: Record<string, string | number | boolean | undefined>): Promise<T> },
+  path: string,
+  key: string,
+  query: Record<string, string | number | boolean | undefined> = {},
+): Promise<{ items: Record<string, unknown>[]; complete: boolean }> {
+  const items: Record<string, unknown>[] = [];
+  for (let page = 1; page <= LIST_PAGES; page += 1) {
+    const body = record(await client.get(path, { ...query, per_page: 100, page }));
+    items.push(...list(body[key]).map(record));
+    if (nextPage(body, page) === null) return { items, complete: true };
+  }
+  return { items, complete: false };
+}
+
 export function nextPage(body: Record<string, unknown>, page: number): number | null {
   return typeof body.next_page === 'string' && body.next_page !== '' ? page + 1 : null;
 }
@@ -191,6 +213,7 @@ export const viewListShape = {
       }),
     )
     .describe('Active views the connected user can use.'),
+  complete: z.boolean().describe('False when there were more than 1,000 views and only the first 1,000 are listed.'),
 };
 
 export const ratingListShape = {
