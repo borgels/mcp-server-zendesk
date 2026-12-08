@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0
+
+- The gateway can renew its own OAuth access token: pass `clientId`,
+  `clientSecret` and `refreshToken` (optionally `accessToken` and
+  `onRefreshToken`) instead of `apiKey`. The token is fetched from
+  `https://{subdomain}.zendesk.com/oauth/tokens` before the first call, within
+  60 seconds of expiring and once after a 401 (the request is then sent once
+  more). Zendesk's new refresh token is handed to `onRefreshToken` and awaited
+  before the new access token is used; if it throws, nothing is sent. One
+  renewal at a time per instance. All of these secrets are redacted like
+  `apiKey`, and a refused renewal says that the connection must be renewed,
+  without Zendesk's text.
+
 ## 0.1.0
 
 First release.
