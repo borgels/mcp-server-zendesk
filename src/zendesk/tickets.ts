@@ -24,8 +24,7 @@ import {
   record,
   text,
   toTicketSummary,
-  type TicketSummary,
-} from './form.js';
+  type TicketSummary, allPages } from './form.js';
 import { redactInScope } from './policy.js';
 import { decodeUploads, uploadFiles, uploadsSchema, type UploadInput } from './attachments.js';
 
@@ -339,9 +338,8 @@ export async function satisfactionRatings(
 // Views
 
 export async function listViews(client: UpstreamClient, input: { includeCounts?: boolean }) {
-  const body = record(await client.get('/views/active', { per_page: 100 }));
-  const views = list(body.views).map(value => {
-    const view = record(value);
+  const { items, complete } = await allPages(client, '/views/active', 'views');
+  const views = items.map(view => {
     const restriction = record(view.restriction);
     return {
       id: idText(view.id) ?? '',
@@ -365,7 +363,7 @@ export async function listViews(client: UpstreamClient, input: { includeCounts?:
       }
     }
   }
-  return { views };
+  return { views, complete };
 }
 
 export async function viewTickets(
@@ -531,6 +529,9 @@ export const ticketChangeFields = {
   groupId: idSchema.optional().describe('Group id.'),
   addTags: z.array(tagSchema).max(50).optional().describe('Tags to add (the others are kept).'),
   removeTags: z.array(tagSchema).max(50).optional().describe('Tags to remove.'),
+  customStatusId: idSchema
+    .optional()
+    .describe("A custom ticket status (zendesk_list_custom_statuses), when the account uses them; it also sets the status it belongs to."),
 };
 
 export const updateTicketShape = {
@@ -572,6 +573,7 @@ type TicketChange = {
   groupId?: string;
   addTags?: string[];
   removeTags?: string[];
+  customStatusId?: string;
   type?: string;
   subject?: string;
   organizationId?: string;
@@ -596,6 +598,7 @@ export function ticketChange(input: TicketChange): Record<string, unknown> {
   if (input.requesterId) ticket.requester_id = idNumber(input.requesterId);
   if (input.customFields?.length) ticket.custom_fields = customFields(input.customFields);
   if (input.dueAt !== undefined) ticket.due_at = input.dueAt;
+  if (input.customStatusId) ticket.custom_status_id = idNumber(input.customStatusId);
   if (Object.keys(ticket).length === 0) throw new Error('Nothing to change: give at least one field.');
   return ticket;
 }
@@ -680,14 +683,12 @@ export async function updateTickets(
 // Macros, merge and jobs
 
 export async function listMacros(client: UpstreamClient, input: { query?: string }) {
-  const body = record(
-    input.query
-      ? await client.get('/macros/search', { query: input.query, per_page: 100 })
-      : await client.get('/macros/active', { per_page: 100 }),
-  );
+  const { items, complete } = input.query
+    ? await allPages(client, '/macros/search', 'macros', { query: input.query })
+    : await allPages(client, '/macros/active', 'macros');
   return {
-    macros: list(body.macros)
-      .map(record)
+    complete,
+    macros: items
       .filter(macro => macro.active !== false)
       .map(macro => ({
         id: idText(macro.id),
@@ -736,28 +737,68 @@ function macroPreview(result: { ticket: Record<string, unknown>; comment: Record
 export async function previewMacro(client: UpstreamClient, input: { ticketId: string; macroId: string }) {
   const person = await actingPerson(client);
   if (isRestricted(person)) await ticketForPerson(client, person, ticketPath(input.ticketId));
-  return macroPreview(await macroResult(client, input.ticketId, input.macroId));
+  return macroPreview(await macroResultFor(client, person?.id, input.ticketId, input.macroId));
 }
 
 export const MACRO_FOR_CONNECTED_USER =
-  "This macro refers to the current user (assigns to, follows as or writes the name of whoever applies it), and Zendesk would fill in the connected user instead of the person asking. Apply it in Zendesk itself; nothing was changed.";
+  "This macro writes the name or details of whoever applies it into the reply, and Zendesk would fill in the connected user instead of the person asking. Apply it in Zendesk itself; nothing was changed.";
 
-/** Whether a macro's actions name the user who applies it ("current_user" or a {{current_user...}} placeholder). */
-function refersToCurrentUser(macro: Record<string, unknown>): boolean {
-  return list(macro.actions).some(action => /current_user/.test(JSON.stringify(record(action).value ?? null)));
+/**
+ * Macro actions that may name "the current user" for a person: assign to them, add them as a follower or as a CC.
+ * The person is put in place of the connected user Zendesk's preview fills in.
+ */
+const PERSON_ACTIONS = new Set(['assignee_id', 'follower', 'cc']);
+
+/**
+ * The actions of a macro that name the current user, by field; refused when the current user is named anywhere else
+ * (a {{current_user.name}} placeholder in the reply text, say), since only Zendesk can fill that in, as the connected user.
+ */
+function currentUserActions(macro: Record<string, unknown>): Set<string> {
+  const fields = new Set<string>();
+  for (const action of list(macro.actions).map(record)) {
+    const value = JSON.stringify(action.value ?? null);
+    if (!/current_user/.test(value)) continue;
+    const field = text(action.field) ?? '';
+    const plain = action.value === 'current_user' || (Array.isArray(action.value) && action.value.length === 1 && action.value[0] === 'current_user');
+    if (!PERSON_ACTIONS.has(field) || !plain) throw new Error(MACRO_FOR_CONNECTED_USER);
+    fields.add(field);
+  }
+  return fields;
+}
+
+/**
+ * What a macro would do to a ticket, for a person when there is one: where the macro names the current user (assign to,
+ * follow as, CC as), the person is put in place of the connected user Zendesk's preview fills in.
+ */
+async function macroResultFor(client: UpstreamClient, personId: number | undefined, ticketId: string, macroId: string) {
+  let fields = new Set<string>();
+  if (personId !== undefined) {
+    const macro = record(record(await client.get(`/macros/${encodePathParam(macroId, 'macroId')}`)).macro);
+    fields = currentUserActions(macro);
+  }
+  const result = await macroResult(client, ticketId, macroId);
+  if (personId === undefined || fields.size === 0) return result;
+  const ticket = { ...result.ticket };
+  if (fields.has('assignee_id')) ticket.assignee_id = personId;
+  if (fields.has('follower') || fields.has('cc')) {
+    const connected = idText(record(record(await client.get('/users/me')).user).id);
+    const swap = (ids: unknown) => {
+      const kept = list(ids).filter(id => idText(id) !== connected);
+      return kept.some(id => idText(id) === String(personId)) ? kept : [...kept, personId];
+    };
+    if (fields.has('follower')) ticket.follower_ids = swap(ticket.follower_ids);
+    if (fields.has('cc')) ticket.collaborator_ids = swap(ticket.collaborator_ids);
+  }
+  return { ticket, comment: result.comment };
 }
 
 export async function applyMacro(client: UpstreamClient, input: { ticketId: string; macroId: string }) {
   const person = await actingPerson(client);
   const actor = person?.id;
   if (isRestricted(person)) await ticketForPerson(client, person, ticketPath(input.ticketId));
-  if (actor !== undefined) {
-    // Zendesk's preview runs as the connected user: for a person, a macro that names "the current user" would put the
-    // connected user on the ticket or in the reply. Such a macro is refused rather than applied under the wrong name.
-    const macro = record(record(await client.get(`/macros/${encodePathParam(input.macroId, 'macroId')}`)).macro);
-    if (refersToCurrentUser(macro)) throw new Error(MACRO_FOR_CONNECTED_USER);
-  }
-  const result = await macroResult(client, input.ticketId, input.macroId);
+  // Zendesk's preview runs as the connected user: for a person, a macro that assigns to, follows as or CCs "the current
+  // user" gets the person instead; one that writes the current user's details into the reply is refused.
+  const result = await macroResultFor(client, actor, input.ticketId, input.macroId);
   const ticket: Record<string, unknown> = Object.fromEntries(
     MACRO_FIELDS.filter(field => field in result.ticket).map(field => [field, result.ticket[field]]),
   );
@@ -849,10 +890,10 @@ export async function getJobStatus(client: UpstreamClient, input: { jobId: strin
 }
 
 export async function listTicketFields(client: UpstreamClient) {
-  const body = record(await client.get('/ticket_fields', { per_page: 100 }));
+  const { items, complete } = await allPages(client, '/ticket_fields', 'ticket_fields');
   return {
-    fields: list(body.ticket_fields)
-      .map(record)
+    complete,
+    fields: items
       .filter(field => field.active !== false)
       .map(field => ({
         id: idText(field.id),

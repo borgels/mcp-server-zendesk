@@ -49,6 +49,14 @@
   (uploaded with `POST /uploads`). Gateway results carry `shown` for the host
   to add after `content`, with image data passed on unchanged.
 - `zendesk_get_help_center_article`: the whole text of an article.
+- Lists past the first 100: `zendesk_list_macros`, `zendesk_list_views` and
+  `zendesk_list_ticket_fields` read every page (up to 1,000) and say
+  `complete`. New: `zendesk_list_tags`, `zendesk_ticket_history` (a ticket's
+  audits) and `zendesk_list_custom_statuses`; `zendesk_update_ticket` and
+  `zendesk_update_tickets` take `customStatusId`.
+- A macro that assigns to, follows as or CCs the current user can be applied
+  and previewed for a person: the person takes the connected user's place.
+  One that writes the current user's details into the reply is still refused.
 
 ## 0.2.0
 
