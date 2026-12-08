@@ -1,6 +1,12 @@
 import { z } from 'zod/v4';
 import { UNTRUSTED_CONTENT_NOTE } from './zendesk/annotations.js';
-import { normalizeZendeskSubdomain, ZendeskClient, zendeskBaseUrl, type ZendeskClientOptions } from './zendesk/client.js';
+import {
+  normalizeZendeskSubdomain,
+  ZendeskClient,
+  zendeskBaseUrl,
+  type ZendeskClientOptions,
+  type ZendeskOAuthCredentials,
+} from './zendesk/client.js';
 import {
   isToolDisabled,
   resolveInstancePolicy,
@@ -157,14 +163,8 @@ export interface GatewayToolCatalogEntry {
   readonly broad: boolean;
 }
 
-export interface ZendeskGatewayOptions extends Omit<ZendeskClientOptions, 'apiKey' | 'email' | 'baseUrl' | 'credentialEnv'> {
-  /**
-   * The secret of this instance: an OAuth access token, or, with `email`, a Zendesk API token. Required; never read
-   * from the environment.
-   */
-  apiKey: string;
-  /** The email of the user an API token belongs to. Only with an API token; leave it out for an OAuth access token. */
-  email?: string;
+interface ZendeskGatewayCommonOptions
+  extends Omit<ZendeskClientOptions, 'apiKey' | 'email' | 'baseUrl' | 'credentialEnv' | 'oauth'> {
   /** The account's subdomain (`acme` or `acme.zendesk.com`). This or `baseUrl` is required. */
   subdomain?: string;
   /** API base URL of this instance (`https://acme.zendesk.com/api/v2`). This or `subdomain` is required. */
@@ -176,6 +176,46 @@ export interface ZendeskGatewayOptions extends Omit<ZendeskClientOptions, 'apiKe
    */
   policy?: InstancePolicy;
 }
+
+/** An instance with one fixed secret: an OAuth access token, or an API token with `email`. */
+export interface ZendeskGatewayApiKeyOptions extends ZendeskGatewayCommonOptions {
+  /**
+   * The secret of this instance: an OAuth access token, or, with `email`, a Zendesk API token. Never read from the
+   * environment.
+   */
+  apiKey: string;
+  /** The email of the user an API token belongs to. Only with an API token; leave it out for an OAuth access token. */
+  email?: string;
+  clientId?: never;
+  clientSecret?: never;
+  refreshToken?: never;
+  accessToken?: never;
+  onRefreshToken?: never;
+}
+
+/**
+ * An instance that renews its own OAuth access token with a refresh token (see ZendeskOAuthCredentials): the access
+ * token is fetched from `https://{subdomain}.zendesk.com/oauth/tokens` before the first call, renewed within 60 seconds
+ * of expiring and once after a 401, and Zendesk's new refresh token is handed to `onRefreshToken` (and awaited)
+ * before the new access token is used. One renewal at a time per instance.
+ */
+export interface ZendeskGatewayOAuthOptions extends ZendeskGatewayCommonOptions {
+  /** The OAuth client's unique identifier. Required; not a secret. */
+  clientId: string;
+  /** The OAuth client's secret. Required; a secret. */
+  clientSecret: string;
+  /** The connection's refresh token. Required; a secret. Zendesk replaces it at every renewal: save the new one from `onRefreshToken`. */
+  refreshToken: string;
+  /** Called with each new refresh token, and awaited before it is relied on. When it throws, the call fails unsent. */
+  onRefreshToken?: (refreshToken: string) => void | Promise<void>;
+  /** An access token to start with (optional; a secret). Used until Zendesk answers 401, then renewed. */
+  accessToken?: string;
+  apiKey?: never;
+  email?: never;
+}
+
+/** Exactly one of the two: `apiKey` (with `email` for an API token), or `clientId`, `clientSecret` and `refreshToken`. */
+export type ZendeskGatewayOptions = ZendeskGatewayApiKeyOptions | ZendeskGatewayOAuthOptions;
 
 /**
  * JSON Schema for a gateway tool's input or answer, derived from the tool's zod schema.
@@ -265,8 +305,17 @@ export const zendeskServerInfo: GatewayServerInfo = Object.freeze({ functionsVer
 
 export { normalizeZendeskSubdomain, zendeskBaseUrl };
 
-function requiredCredential(options: ZendeskGatewayOptions, name: 'apiKey' | 'baseUrl'): string {
-  const value: unknown = (options as Partial<ZendeskGatewayOptions> | undefined)?.[name];
+type SecretName = 'apiKey' | 'clientSecret' | 'refreshToken' | 'accessToken';
+const SECRET_NAMES: readonly SecretName[] = ['apiKey', 'clientSecret', 'refreshToken', 'accessToken'];
+const OAUTH_OPTIONS = ['clientId', 'clientSecret', 'refreshToken', 'accessToken', 'onRefreshToken'] as const;
+
+/** One option, read without trusting the shape of what the host passed. */
+function optionOf(options: ZendeskGatewayOptions, name: string): unknown {
+  return typeof options === 'object' && options !== null ? (options as unknown as Record<string, unknown>)[name] : undefined;
+}
+
+function requiredCredential(options: ZendeskGatewayOptions, name: SecretName | 'baseUrl'): string {
+  const value = optionOf(options, name);
   if (typeof value !== 'string' || value.trim() === '') {
     throw new ConfigError(
       name === 'baseUrl'
@@ -276,59 +325,141 @@ function requiredCredential(options: ZendeskGatewayOptions, name: 'apiKey' | 'ba
   }
   // Key admission (src/key-admission.ts): printable ASCII of 16 characters or more, sharing no piece with any text of
   // ours. Checked before anything is built from the key; the refusal is a fixed text that holds no piece of it.
-  if (name === 'apiKey' && !admitsKey(value.trim())) {
+  if (name !== 'baseUrl' && !admitsKey(value.trim())) {
     throw new ConfigError(keyRefusedText(value.trim()));
   }
   return value.trim();
 }
 
+/** The given form of each secret option, admitted or not, so every error can be masked against it. */
+function givenSecrets(options: ZendeskGatewayOptions): string[] {
+  const forms: string[] = [];
+  for (const name of SECRET_NAMES) {
+    const value = optionOf(options, name);
+    if (typeof value === 'string' && value !== '') forms.push(value, value.trim());
+  }
+  return forms;
+}
+
+/** The credentials of one instance, admitted: an API key, or OAuth with a refresh token. */
+type GatewayCredentials =
+  | { kind: 'apiKey'; apiKey: string; secrets: string[] }
+  | { kind: 'oauth'; oauth: ZendeskOAuthCredentials; secrets: string[] };
+
 /**
- * Create one gateway instance. `apiKey` and `baseUrl` are required and
- * are the only credentials the instance uses; a missing value fails here.
+ * Exactly one way to authenticate, checked strictly: `apiKey` (and `email` for an API token), or `clientId`,
+ * `clientSecret` and `refreshToken` (with `accessToken` and `onRefreshToken` if wanted). A mix of the two is refused.
+ * Every secret is admitted (src/key-admission.ts) and registered with `guard` as soon as it is admitted.
+ */
+function admittedCredentials(options: ZendeskGatewayOptions, guard: SecretRedactor): GatewayCredentials {
+  const has = (name: string) => optionOf(options, name) !== undefined;
+  const oauthGiven = OAUTH_OPTIONS.filter(has);
+  if (has('apiKey') && oauthGiven.length > 0) {
+    throw new ConfigError(
+      'createZendeskGateway takes either options.apiKey or options.clientId, options.clientSecret and options.refreshToken, not both.',
+    );
+  }
+  if (oauthGiven.length === 0) {
+    const apiKey = requiredCredential(options, 'apiKey');
+    guard.addSecret(apiKey);
+    return { kind: 'apiKey', apiKey, secrets: [apiKey] };
+  }
+  if (has('email')) {
+    throw new ConfigError('createZendeskGateway: options.email goes with an API token in options.apiKey, not with OAuth.');
+  }
+  const clientSecret = requiredCredential(options, 'clientSecret');
+  guard.addSecret(clientSecret);
+  const refreshToken = requiredCredential(options, 'refreshToken');
+  guard.addSecret(refreshToken);
+  const accessToken = has('accessToken') ? requiredCredential(options, 'accessToken') : undefined;
+  guard.addSecret(accessToken);
+  const secrets = [clientSecret, refreshToken, ...(accessToken === undefined ? [] : [accessToken])];
+  if (new Set(secrets).size !== secrets.length) {
+    throw new ConfigError(keyRefusedText(clientSecret));
+  }
+  const clientId = optionOf(options, 'clientId');
+  // The client id is not a secret, but it is sent to the token endpoint: printable ASCII without spaces.
+  if (typeof clientId !== 'string' || !/^[\x21-\x7e]{1,200}$/.test(clientId.trim())) {
+    throw new ConfigError('createZendeskGateway requires options.clientId, the OAuth client\'s unique identifier.');
+  }
+  const onRefreshToken = optionOf(options, 'onRefreshToken');
+  if (onRefreshToken !== undefined && typeof onRefreshToken !== 'function') {
+    throw new ConfigError('createZendeskGateway: options.onRefreshToken must be a function that keeps the new refresh token.');
+  }
+  return {
+    kind: 'oauth',
+    oauth: {
+      clientId: clientId.trim(),
+      clientSecret,
+      refreshToken,
+      ...(accessToken === undefined ? {} : { accessToken }),
+      ...(onRefreshToken === undefined ? {} : { onRefreshToken: onRefreshToken as ZendeskOAuthCredentials['onRefreshToken'] }),
+    },
+    secrets,
+  };
+}
+
+/**
+ * Create one gateway instance. Exactly one way to authenticate is required (`apiKey`, or `clientId`, `clientSecret`
+ * and `refreshToken`), and `subdomain` or `baseUrl`; these are the only credentials the instance uses, and a missing
+ * or mixed value fails here.
  */
 export function createZendeskGateway(options: ZendeskGatewayOptions) {
-  let apiKey: string | undefined;
-  let guard: Redactor | undefined;
+  let first: string | undefined;
+  const guard = new SecretRedactor();
   // What the host gave, admitted or not: every error is masked against it.
-  const given: unknown = (options as Partial<ZendeskGatewayOptions> | undefined)?.apiKey;
-  const secrets = typeof given === 'string' ? [given, given.trim()] : [];
+  const secrets = givenSecrets(options);
+  const refusal = () => keyRefusedText(first ?? '');
   try {
-    // Admission first, before a redactor is built from the key.
-    apiKey = requiredCredential(options, 'apiKey');
+    // Every given secret is known to the guard before any validation that can throw.
+    for (const form of secrets) guard.addSecret(form);
+    // Admission first, before a client is built from the keys.
+    const credentials = admittedCredentials(options, guard);
+    first = credentials.secrets[0];
     // Our own fixed texts, the tool list and a construction error are checked by piece (forRecords): none of them
     // holds text from a caller or from the system.
-    guard = new SecretRedactor().addSecret(apiKey).forRecords;
-    // The fixed outputs of the sink check (src/fallbacks.ts) must hold no piece of the key.
-    if (leaksSecret(fixedOutputs(), guard)) {
-      throw new ConfigError(keyRefusedText(apiKey));
+    // The fixed outputs of the sink check (src/fallbacks.ts) must hold no piece of a key.
+    if (leaksSecret(fixedOutputs(), guard.forRecords)) {
+      throw new ConfigError(refusal());
     }
-    const gateway = buildGateway(options, apiKey);
+    const gateway = buildGateway(options, credentials);
     // The tool list leaves the gateway as it is: a key that shares a piece with it is refused.
-    if (leaksSecret(gateway.tools, guard)) {
-      throw new ConfigError(keyRefusedText(apiKey));
+    if (leaksSecret(gateway.tools, guard.forRecords)) {
+      throw new ConfigError(refusal());
     }
     return gateway;
   } catch (error) {
     const raw = error instanceof Error ? error.message : String(error);
     let message = raw;
-    if (guard && apiKey !== undefined) {
-      // Redacted, then checked whole as the very last step: a message that still holds a piece of the key becomes
+    if (secrets.length > 0) {
+      // Redacted, then checked whole as the very last step: a message that still holds a piece of a key becomes
       // the fixed refusal.
-      message = guard.redact(raw);
-      if (leaksSecret(message, guard)) message = keyRefusedText(apiKey);
+      message = guard.forRecords.redact(raw);
+      if (leaksSecret(message, guard.forRecords)) message = refusal();
     }
     // A fresh error in final form (src/key-admission.ts, sealedError): no cause, a stack without frames, and name,
-    // message and stack masked against the key. Then the sink check on the finished object.
+    // message and stack masked against every key. Then the sink check on the finished object.
     const final = sealedError(error instanceof ConfigError ? new ConfigError(message) : new Error(message), ...secrets);
-    if (guard && apiKey !== undefined && leaksSecret(final, guard)) {
-      throw sealedError(new ConfigError(keyRefusedText(apiKey)), ...secrets);
+    if (secrets.length > 0 && leaksSecret(final, guard.forRecords)) {
+      throw sealedError(new ConfigError(refusal()), ...secrets);
     }
     throw final;
   }
 }
 
-function buildGateway(options: ZendeskGatewayOptions, apiKey: string) {
-  const { policy: hostPolicy, subdomain, email, ...clientOptions } = options;
+function buildGateway(options: ZendeskGatewayOptions, credentials: GatewayCredentials) {
+  const {
+    policy: hostPolicy,
+    subdomain,
+    email,
+    apiKey: _apiKey,
+    clientId: _clientId,
+    clientSecret: _clientSecret,
+    refreshToken: _refreshToken,
+    accessToken: _accessToken,
+    onRefreshToken: _onRefreshToken,
+    ...clientOptions
+  } = options;
   const baseUrl =
     typeof subdomain === 'string' && subdomain.trim() !== '' && options.baseUrl === undefined
       ? zendeskBaseUrl(subdomain)
@@ -345,8 +476,8 @@ function buildGateway(options: ZendeskGatewayOptions, apiKey: string) {
   }
   const client = new ZendeskClient({
     ...clientOptions,
-    apiKey,
-    ...(email !== undefined ? { email: email.trim() } : {}),
+    ...(credentials.kind === 'oauth' ? { oauth: credentials.oauth } : { apiKey: credentials.apiKey }),
+    ...(credentials.kind === 'apiKey' && email !== undefined ? { email: email.trim() } : {}),
     baseUrl,
     credentialEnv: {},
     // Under a host's policy nothing is read from the environment, this switch included.

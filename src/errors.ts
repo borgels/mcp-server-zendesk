@@ -83,6 +83,8 @@ export interface Redactor {
  * back to the caller (audit records, log lines, construction errors).
  */
 export class SecretRedactor implements Redactor {
+  /** Each value as it was added, and whether its pieces are redacted in records (addSecret) or not (addDerived). */
+  private readonly values = new Map<string, boolean>();
   private readonly secrets = new Set<string>();
   /** The secrets, longest first, so that a secret that contains another is replaced whole. */
   private ordered: string[] = [];
@@ -115,13 +117,32 @@ export class SecretRedactor implements Redactor {
     if (!value || value.length < MIN_SECRET_LENGTH) {
       return this;
     }
-    for (const form of new Set([value, encodeURIComponent(value), JSON.stringify(value).slice(1, -1)])) {
+    // A value added both ways keeps its pieces.
+    this.values.set(value, pieces || this.values.get(value) === true);
+    this.register(value, pieces);
+    this.ordered = [...this.secrets].sort((a, b) => b.length - a.length);
+    return this;
+  }
+
+  private register(value: string, pieces: boolean): void {
+    for (const form of secretForms(value)) {
       this.secrets.add(form);
       if (!pieces) continue;
       for (let i = 0; i + FRAGMENT_LENGTH <= form.length; i += 1) {
         this.fragments.add(form.slice(i, i + FRAGMENT_LENGTH));
       }
     }
+  }
+
+  /**
+   * Stop redacting a value added before (an access token that has expired and been replaced). Every other value
+   * stays redacted as it was, its pieces included.
+   */
+  removeSecret(value: string): this {
+    if (!this.values.delete(value)) return this;
+    this.secrets.clear();
+    this.fragments.clear();
+    for (const [secret, pieces] of this.values) this.register(secret, pieces);
     this.ordered = [...this.secrets].sort((a, b) => b.length - a.length);
     return this;
   }
@@ -197,6 +218,17 @@ export class SecretRedactor implements Redactor {
     }
     return out;
   }
+}
+
+/** A secret as it is, URL-encoded and JSON-escaped. A value that cannot be URL-encoded (a lone surrogate) has no such form. */
+function secretForms(value: string): Set<string> {
+  let encoded = value;
+  try {
+    encoded = encodeURIComponent(value);
+  } catch {
+    // No URL-encoded form to match.
+  }
+  return new Set([value, encoded, JSON.stringify(value).slice(1, -1)]);
 }
 
 function applyPatterns(value: string, patterns: readonly RegExp[]): string {
@@ -299,6 +331,27 @@ export interface FailureMetadata {
 }
 
 /**
+ * Zendesk refused to renew the connection's access (the token endpoint answered 400, 401 or 403: the refresh token
+ * has expired, was used already or was revoked, or the OAuth client was changed). The message is our own and holds
+ * nothing from the answer; the status and request id are kept for failureMetadata.
+ */
+export class ZendeskTokenError extends Error {
+  readonly status: number;
+  /** The vendor's own id for the request, when a response header gives one as a UUID or hex id. */
+  readonly requestId?: string;
+
+  constructor(status: number, requestId?: string) {
+    super(
+      `Zendesk refused to renew the connection's access (HTTP ${status}). The connection must be renewed: ` +
+        'a person with access to the Zendesk account connects it again.',
+    );
+    this.name = 'ZendeskTokenError';
+    this.status = status;
+    this.requestId = vendorRequestId(requestId);
+  }
+}
+
+/**
  * A redirect the upstream API answered with, refused by the client. The message is our own (method and status,
  * never the Location, which is the vendor's text); the status and request id are kept for failureMetadata.
  */
@@ -320,7 +373,9 @@ export class UpstreamRedirectError extends Error {
  * refused, gives its status and request id.
  */
 export function failureMetadata(error: unknown): FailureMetadata | undefined {
-  if (!(error instanceof ZendeskHttpError) && !(error instanceof UpstreamRedirectError)) return undefined;
+  if (!(error instanceof ZendeskHttpError) && !(error instanceof UpstreamRedirectError) && !(error instanceof ZendeskTokenError)) {
+    return undefined;
+  }
   const status = error.status;
   if (!Number.isInteger(status) || status < 100 || status > 599) return undefined;
   const requestId = vendorRequestId(error.requestId);

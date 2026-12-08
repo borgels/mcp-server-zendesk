@@ -1,6 +1,37 @@
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
-import { ZendeskHttpError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
+import { ZendeskHttpError, ZendeskTokenError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
 import { USER_AGENT } from '../version.js';
+
+export { ZendeskTokenError };
+
+/**
+ * OAuth with a refresh token, instead of `apiKey`: Zendesk's authorization code flow
+ * (https://developer.zendesk.com/api-reference/ticketing/oauth/grant_type_tokens/). A person with access to the
+ * account connects it to the OAuth client once; the host keeps the refresh token from that. The client exchanges it,
+ * with the OAuth client's id and secret, at `https://{subdomain}.zendesk.com/oauth/tokens` (the origin of the base
+ * URL, never another address) for an access token, before the first request, when the access token is within 60
+ * seconds of expiring, and once after a 401. Zendesk hands out a new refresh token at every renewal and the old one
+ * stops working, so the client gives the new one to the host (`onRefreshToken`) before it uses the new access token.
+ */
+export interface ZendeskOAuthCredentials {
+  /** The OAuth client's unique identifier. Not a secret. */
+  clientId: string;
+  /** The OAuth client's secret. A secret. */
+  clientSecret: string;
+  /** The refresh token the connection gave. A secret; replaced at every renewal. */
+  refreshToken: string;
+  /**
+   * An access token to start with (optional; a secret). Its lifetime is not known, so it is used until Zendesk
+   * answers 401, and then renewed. Without it the client renews before its first request.
+   */
+  accessToken?: string;
+  /**
+   * Called with the new refresh token when Zendesk rotates it, and awaited before the new access token is used. A host
+   * that stores tokens must save it here, or the connection is lost. When it throws, the call fails and nothing is
+   * sent to the API; the next call renews again (with the new refresh token, kept in memory) and offers the newer one.
+   */
+  onRefreshToken?: (refreshToken: string) => void | Promise<void>;
+}
 
 export interface ZendeskClientOptions {
   /**
@@ -13,6 +44,8 @@ export interface ZendeskClientOptions {
    * access token. When omitted, read from ZENDESK_EMAIL in `credentialEnv`.
    */
   email?: string;
+  /** OAuth with a refresh token, instead of `apiKey` and `email` (see ZendeskOAuthCredentials). Never read from the environment. */
+  oauth?: ZendeskOAuthCredentials;
   /**
    * API base URL (`https://{subdomain}.zendesk.com/api/v2`). When omitted, built from ZENDESK_SUBDOMAIN, or read from
    * ZENDESK_BASE_URL, in `credentialEnv`.
@@ -45,6 +78,8 @@ export interface ZendeskClientOptions {
   allowCustomBaseUrl?: boolean;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** Injectable for tests: the clock that access token lifetimes are measured against. */
+  now?: () => number;
 }
 
 export type QueryValue = string | number | boolean | null | undefined;
@@ -80,6 +115,19 @@ export function normalizeZendeskSubdomain(input: string): string {
 export function zendeskBaseUrl(subdomain: string): string {
   return `https://${normalizeZendeskSubdomain(subdomain)}.zendesk.com/api/v2`;
 }
+
+/** An access token is renewed this long before it expires. */
+const TOKEN_EARLY_RENEWAL_MS = 60_000;
+/** Path of Zendesk's token endpoint, on the account's own host. */
+const TOKEN_PATH = '/oauth/tokens';
+/** The error when the host could not keep the refresh token Zendesk rotated to. Nothing was sent to the API. */
+export const REFRESH_NOT_KEPT =
+  'Refused: the new refresh token from Zendesk could not be kept by the host, so nothing was sent to Zendesk. Retry the call.';
+/** With OAuth the address must be Zendesk's own: the client secret is never sent anywhere else. */
+const OAUTH_HOST_REFUSED =
+  'With OAuth the address must be https://{subdomain}.zendesk.com: the client secret and refresh token are sent to no other host.';
+/** Access tokens replaced by a renewal that stay redacted (an error in flight may still hold one). */
+const RETIRED_TOKENS_KEPT = 2;
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES_LIMIT = 100 * 1024 * 1024;
@@ -171,6 +219,13 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
 export class ZendeskClient implements UpstreamClient {
   readonly redactor: SecretRedactor;
   private readonly authorization?: string;
+  private readonly oauth?: Omit<ZendeskOAuthCredentials, 'refreshToken' | 'accessToken'>;
+  private refreshToken?: string;
+  private access?: { token: string; expiresAt: number };
+  private readonly retired: string[] = [];
+  private readonly retiredRefreshTokens: string[] = [];
+  private pendingToken?: Promise<string>;
+  private readonly now: () => number;
   readonly baseUrl?: string;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
@@ -183,10 +238,20 @@ export class ZendeskClient implements UpstreamClient {
 
   constructor(options: ZendeskClientOptions = {}) {
     const credentialEnv = options.credentialEnv ?? process.env;
-    const apiKey = options.apiKey ?? readEnvString('ZENDESK_API_KEY', credentialEnv);
-    const email = options.email ?? (options.apiKey === undefined ? readEnvString('ZENDESK_EMAIL', credentialEnv) : undefined);
+    const oauth = options.oauth;
+    // With OAuth no API key or email is used, from the options or the environment.
+    const apiKey = oauth ? undefined : (options.apiKey ?? readEnvString('ZENDESK_API_KEY', credentialEnv));
+    const email = oauth
+      ? undefined
+      : (options.email ?? (options.apiKey === undefined ? readEnvString('ZENDESK_EMAIL', credentialEnv) : undefined));
     this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(apiKey);
-    if (apiKey) {
+    if (oauth) {
+      this.oauth = { clientId: oauth.clientId, clientSecret: oauth.clientSecret, onRefreshToken: oauth.onRefreshToken };
+      this.refreshToken = oauth.refreshToken;
+      this.redactor.addSecret(oauth.clientSecret).addSecret(oauth.refreshToken).addSecret(oauth.accessToken);
+      // A given access token's lifetime is not known: it is used until Zendesk answers 401.
+      if (oauth.accessToken) this.access = { token: oauth.accessToken, expiresAt: Number.POSITIVE_INFINITY };
+    } else if (apiKey) {
       if (email !== undefined) {
         // An API token goes as Basic {email}/token:{token}. The encoded form begins with the email, which is not
         // secret, so it is matched whole only.
@@ -202,10 +267,17 @@ export class ZendeskClient implements UpstreamClient {
       options.baseUrl ?? (subdomain !== undefined ? zendeskBaseUrl(subdomain) : readEnvString('ZENDESK_BASE_URL', credentialEnv));
     if (baseUrl !== undefined) {
       this.baseUrl = trimTrailingSlash(baseUrl);
-      assertSafeBaseUrl(
-        this.baseUrl,
-        options.allowCustomBaseUrl ?? readEnvBoolean('ZENDESK_ALLOW_CUSTOM_BASE_URL', false),
-      );
+      // With OAuth the client secret and refresh token go to the base URL's host: only ever Zendesk's (or loopback for
+      // local mocks), whatever allowCustomBaseUrl or the environment says.
+      if (oauth) {
+        try {
+          assertSafeBaseUrl(this.baseUrl, false);
+        } catch {
+          throw new ConfigError(OAUTH_HOST_REFUSED);
+        }
+      } else {
+        assertSafeBaseUrl(this.baseUrl, options.allowCustomBaseUrl ?? readEnvBoolean('ZENDESK_ALLOW_CUSTOM_BASE_URL', false));
+      }
     }
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = intOption('timeoutMs', options.timeoutMs, 'ZENDESK_TIMEOUT_MS', 30_000, 1, MAX_TIMER_MS);
@@ -224,6 +296,7 @@ export class ZendeskClient implements UpstreamClient {
     this.retryBaseDelayMs = intOption('retryBaseDelayMs', options.retryBaseDelayMs, undefined, 500, 0, 60_000);
     this.retryBudgetMs = intOption('retryBudgetMs', options.retryBudgetMs, undefined, 10_000, 0, 600_000);
     this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    this.now = options.now ?? Date.now;
   }
 
   async get<T>(path: string, query?: Record<string, QueryValue>): Promise<T> {
@@ -259,47 +332,197 @@ export class ZendeskClient implements UpstreamClient {
     return url.toString();
   }
 
-  private headers(): Record<string, string> {
-    if (!this.authorization) {
+  private headers(token?: string): Record<string, string> {
+    const authorization = token !== undefined ? `Bearer ${token}` : this.authorization;
+    if (!authorization) {
       throw new Error('Missing ZENDESK_API_KEY. Set it in the MCP server environment.');
     }
     return {
       Accept: 'application/json',
       'User-Agent': USER_AGENT,
-      [API_KEY_HEADER]: this.authorization,
+      [API_KEY_HEADER]: authorization,
     };
   }
 
   private async request<T>(method: HttpMethod, url: string, body?: unknown): Promise<T> {
-    const headers = this.headers();
-    const init: RequestInit = { method, headers };
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(body);
-    }
+    // With OAuth, a 401 means the access token was not accepted and nothing was done: renew it once and send again.
+    // Nothing else is ever sent twice (a write is sent once, see execute()).
+    for (let attempt = 1; ; attempt += 1) {
+      const token = this.oauth ? await this.accessToken() : undefined;
+      const headers = this.headers(token);
+      const init: RequestInit = { method, headers };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+      }
 
-    return this.execute(method, url, init, async response => {
+      const result = await this.execute(method, url, init, async response => {
+        if (isRedirect(response.status)) {
+          await discardBody(response);
+          throw new UpstreamRedirectError(this.redactor.redact(redirectRefusedMessage(response, method, url)), {
+            status: response.status,
+            requestId: requestIdFrom(response.headers),
+          });
+        }
+
+        if (token !== undefined && response.status === 401 && attempt === 1) {
+          await discardBody(response);
+          return { unauthorised: true as const };
+        }
+
+        if (!response.ok) {
+          // The body is the vendor's text: it is never read into an error, a result or an audit record.
+          await discardBody(response);
+          throw new ZendeskHttpError({
+            status: response.status,
+            url: describeUrl(url),
+            retryAfter: response.headers.get('retry-after') ?? undefined,
+            requestId: requestIdFrom(response.headers),
+          });
+        }
+
+        return { body: (await readResponseBody(response, this.maxResponseBytes)) as T };
+      });
+      if ('unauthorised' in result) {
+        this.dropAccessToken(token as string);
+        continue;
+      }
+      return result.body;
+    }
+  }
+
+  /** The token endpoint: always /oauth/tokens on the host of the base URL (https://{subdomain}.zendesk.com). */
+  private tokenUrl(): string {
+    if (!this.baseUrl) {
+      throw new Error('Missing ZENDESK_SUBDOMAIN. Set it in the MCP server environment.');
+    }
+    const url = new URL(TOKEN_PATH, new URL(this.baseUrl).origin);
+    // Checked again where it is used: the token request goes to Zendesk (or loopback for local mocks) only.
+    try {
+      assertSafeBaseUrl(url.origin, false);
+    } catch {
+      throw new ConfigError(OAUTH_HOST_REFUSED);
+    }
+    return url.toString();
+  }
+
+  /** The access token in use, renewed when it is about to expire. One renewal at a time per client. */
+  private async accessToken(): Promise<string> {
+    if (this.access && this.access.expiresAt - TOKEN_EARLY_RENEWAL_MS > this.now()) return this.access.token;
+    this.pendingToken ??= this.renewAccessToken().finally(() => {
+      this.pendingToken = undefined;
+    });
+    return this.pendingToken;
+  }
+
+  /** Forget the access token (after a 401), so the next request renews it, unless another call already has. */
+  private dropAccessToken(token: string): void {
+    if (this.access?.token === token) {
+      this.access = undefined;
+      this.retire(token);
+    }
+  }
+
+  /** A replaced refresh token stays redacted for RETIRED_TOKENS_KEPT renewals; older ones are let go. */
+  private retireRefreshToken(token: string): void {
+    this.retiredRefreshTokens.push(token);
+    while (this.retiredRefreshTokens.length > RETIRED_TOKENS_KEPT) {
+      this.redactor.removeSecret(this.retiredRefreshTokens.shift() as string);
+    }
+  }
+
+  /** A replaced access token stays redacted for RETIRED_TOKENS_KEPT renewals; older ones are let go. */
+  private retire(token: string): void {
+    this.retired.push(token);
+    while (this.retired.length > RETIRED_TOKENS_KEPT) this.redactor.removeSecret(this.retired.shift() as string);
+  }
+
+  /**
+   * POST a refresh-token grant to the token endpoint (sent once: a renewal that reached Zendesk has used up the
+   * refresh token). The answer must hold an access_token; expires_in (seconds) sets its lifetime, and without it the
+   * token is used until a 401. A new refresh_token replaces the one in use, and the host keeps it first.
+   */
+  private async renewAccessToken(): Promise<string> {
+    const oauth = this.oauth as NonNullable<typeof this.oauth>;
+    const tokenUrl = this.tokenUrl();
+    const init: RequestInit = {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'User-Agent': USER_AGENT, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'refresh_token',
+        refresh_token: this.refreshToken,
+        client_id: oauth.clientId,
+        client_secret: oauth.clientSecret,
+      }),
+    };
+    const answer = await this.execute('POST', tokenUrl, init, async response => {
       if (isRedirect(response.status)) {
         await discardBody(response);
-        throw new UpstreamRedirectError(this.redactor.redact(redirectRefusedMessage(response, method, url)), {
+        throw new UpstreamRedirectError(redirectRefusedMessage(response, 'POST', tokenUrl), {
           status: response.status,
           requestId: requestIdFrom(response.headers),
         });
       }
-
       if (!response.ok) {
-        // The body is the vendor's text: it is never read into an error, a result or an audit record.
+        // The body is the token service's text: it is never read into an error. The status alone says what happened.
         await discardBody(response);
+        if (response.status === 400 || response.status === 401 || response.status === 403) {
+          throw new ZendeskTokenError(response.status, requestIdFrom(response.headers));
+        }
         throw new ZendeskHttpError({
           status: response.status,
-          url: describeUrl(url),
+          url: describeUrl(tokenUrl),
           retryAfter: response.headers.get('retry-after') ?? undefined,
           requestId: requestIdFrom(response.headers),
         });
       }
-
-      return (await readResponseBody(response, this.maxResponseBytes)) as T;
+      return readResponseBody(response, this.maxResponseBytes);
     });
+    const value = answer && typeof answer === 'object' && !Array.isArray(answer) ? (answer as Record<string, unknown>) : {};
+    const token = value.access_token;
+    if (typeof token !== 'string' || !/^[\x21-\x7e]{16,16384}$/.test(token)) {
+      throw new Error('Zendesk answered the token request without an access token. Nothing in the answer was used.');
+    }
+    if (value.token_type !== undefined && (typeof value.token_type !== 'string' || value.token_type.toLowerCase() !== 'bearer')) {
+      throw new Error('Zendesk answered the token request with another token type than Bearer. Nothing in the answer was used.');
+    }
+    // Zendesk gives no lifetime for clients made before 30 April 2026: such a token is used until a 401.
+    const expiresIn =
+      typeof value.expires_in === 'number' && Number.isSafeInteger(value.expires_in) && value.expires_in > 0
+        ? value.expires_in
+        : undefined;
+    this.redactor.addSecret(token);
+    const rotated = value.refresh_token;
+    if (typeof rotated === 'string' && /^[\x21-\x7e]{16,8192}$/.test(rotated) && rotated !== this.refreshToken) {
+      // Zendesk rotates refresh tokens and the old one stops working: the new one is used from now on, and both stay
+      // redacted.
+      this.redactor.addSecret(rotated);
+      const replaced = this.refreshToken;
+      this.refreshToken = rotated;
+      // The replaced refresh token no longer works; it stays redacted for two renewals and is then let go.
+      if (replaced) this.retireRefreshToken(replaced);
+      // The host keeps the new token before anything is sent with the new access token. A host that cannot keep it
+      // gets an error, nothing is sent, and the access token is not taken into use, so the next call renews with the
+      // token kept here and offers the newer one.
+      if (oauth.onRefreshToken) {
+        try {
+          await oauth.onRefreshToken(rotated);
+        } catch {
+          // The access token just issued is never used; it is let go like a replaced one.
+          this.retire(token);
+          throw new Error(REFRESH_NOT_KEPT);
+        }
+      }
+    }
+    // Only a token taken into use retires the one before it. Retired tokens stay redacted for two renewals; older
+    // ones have been replaced long ago and are let go, so a long-lived instance does not grow without end.
+    const previous = this.access?.token;
+    if (previous && previous !== token) this.retire(previous);
+    this.access = {
+      token,
+      expiresAt: expiresIn === undefined ? Number.POSITIVE_INFINITY : this.now() + expiresIn * 1000,
+    };
+    return token;
   }
 
   /**

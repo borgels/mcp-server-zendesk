@@ -1,6 +1,6 @@
 {
   "name": "mcp-server-zendesk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "mcpName": "io.github.borgels/mcp-server-zendesk",
   "description": "Unofficial MCP server for Zendesk Support: tickets, replies, macros, views, customers and organizations.",
   "type": "module",
