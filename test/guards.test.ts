@@ -100,6 +100,11 @@ describe('many tickets at once', () => {
     expect(refused.isError).toBe(true);
     expect(texts(refused)[0]).toContain(`At most ${UPDATE_TICKETS_STATUS_MAX} rows`);
     expect(fetchImpl).not.toHaveBeenCalled();
+    // A custom status is a status change too, alone or mixed with status.
+    const custom = items.map((item, i) => (i % 2 ? { ticketId: item.ticketId, customStatusId: '81' } : item));
+    const refusedCustom = await gw.callTool('update_tickets', { items: custom });
+    expect(texts(refusedCustom)[0]).toContain(`At most ${UPDATE_TICKETS_STATUS_MAX} rows`);
+    expect(fetchImpl).not.toHaveBeenCalled();
     // Other fields are not limited.
     const tags = Array.from({ length: 60 }, (_, i) => ({ ticketId: String(i + 1), addTags: ['x'] }));
     await gw.callTool('update_tickets', { items: tags });

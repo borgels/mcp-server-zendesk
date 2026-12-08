@@ -653,7 +653,8 @@ export async function updateTickets(
   client: UpstreamClient,
   input: { items: Array<TicketChange & { ticketId: string }> },
 ): Promise<BatchOutcome> {
-  const statusRows = input.items.filter(row => row.status !== undefined).length;
+  // A custom status sets the status it belongs to: it counts as a status change too.
+  const statusRows = input.items.filter(row => row.status !== undefined || row.customStatusId !== undefined).length;
   if (statusRows > UPDATE_TICKETS_STATUS_MAX) {
     throw new Error(
       `At most ${UPDATE_TICKETS_STATUS_MAX} rows of one call may change status, since a status change can email the customer (${statusRows} do); nothing was sent. Split the change into several calls.`,
