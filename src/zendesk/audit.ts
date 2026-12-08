@@ -150,10 +150,20 @@ const ID_FIELDS = [
   'viewId',
   'macroId',
   'jobId',
+  'assigneeId',
+  'requesterId',
 ] as const;
 
+/**
+ * Choices that decide who hears about a change or who can see what, logged as given: whether a comment is public, the
+ * status set, and the explicit yes to a new recipient, an access change or a merge across requesters. Booleans and
+ * fixed values only, never free text.
+ */
+const CHOICE_FIELDS = ['public', 'status', 'newRecipient', 'allowAccessChange', 'allowDifferentRequesters', 'commentsPublic'] as const;
+const CHOICE_VALUES = new Set(['new', 'open', 'pending', 'hold', 'solved', 'closed']);
+
 /** Free-text fields are hashed so user-written text does not land in the log. */
-const FREE_TEXT_FIELDS = ['name', 'query'] as const;
+const FREE_TEXT_FIELDS = ['name', 'query', 'requesterEmail'] as const;
 
 /** Write payload objects: only their field names are logged. */
 const PAYLOAD_FIELDS = ['body', 'patch'] as const;
@@ -171,6 +181,15 @@ export function auditTarget(input: unknown): Record<string, unknown> | undefined
     if (value[field] !== undefined) {
       target[field] = value[field];
     }
+  }
+
+  for (const field of CHOICE_FIELDS) {
+    const choice = value[field];
+    if (typeof choice === 'boolean' || (typeof choice === 'string' && CHOICE_VALUES.has(choice))) target[field] = choice;
+  }
+  // Which fields a change sets that decide who can see what (their values are ids or lists, logged as present only).
+  if (value.organizationId !== undefined || value.domainNames !== undefined) {
+    target.accessFields = ['organizationId', 'domainNames'].filter(field => value[field] !== undefined);
   }
 
   for (const field of FREE_TEXT_FIELDS) {

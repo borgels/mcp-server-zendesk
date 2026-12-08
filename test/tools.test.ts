@@ -193,7 +193,7 @@ describe('gateway export', () => {
       ['search_help_center', 'read', true],
       ['get_job_status', 'read', true],
       ['create_ticket', 'write', false],
-      ['reply_ticket', 'write', false],
+      ['reply_ticket', 'destructive', false],
       ['update_ticket', 'destructive', false],
       ['update_tickets', 'destructive', false],
       ['apply_macro', 'destructive', false],
