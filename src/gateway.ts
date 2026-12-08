@@ -1,3 +1,4 @@
+import { shownContentOf } from './zendesk/attachments.js';
 import { z } from 'zod/v4';
 import { UNTRUSTED_CONTENT_NOTE } from './zendesk/annotations.js';
 import {
@@ -112,8 +113,22 @@ export interface GatewayToolDefinition {
  */
 export type GatewayFailure = FailureMetadata;
 
+/** An image in an answer (show_attachment): base64 image data, passed on as it is. */
+export interface GatewayImageContent {
+  type: 'image';
+  data: string;
+  mimeType: string;
+}
+
 export interface GatewayToolResult {
   content: Array<{ type: 'text'; text: string }>;
+  /**
+   * What show_attachment shows, in MCP content form, for the host to put after `content` in the answer it passes on:
+   * an image behind a text caption, or a text file as text. Absent on other tools and on errors. Text is redacted like
+   * the rest of the result; image data is never redacted or changed (its bytes were checked for the instance's
+   * secrets before they were encoded, and an image that holds one is not shown).
+   */
+  shown?: Array<{ type: 'text'; text: string } | GatewayImageContent>;
   structuredContent?: GatewayJsonValue;
   isError?: boolean;
   /** On an error result from the upstream API only: its HTTP status and request id (see GatewayFailure). */
@@ -536,14 +551,17 @@ function buildGateway(options: ZendeskGatewayOptions, credentials: GatewayCreden
           // A second pass covers what the first one inserted (the depth placeholder). Then the sink check, as the very
           // last step: a result that still holds the whole key anywhere, outer fields included, is withheld whole.
           result => {
+            // Image data is set aside before redaction and put back unchanged afterwards (its bytes were checked for
+            // the secrets before they were encoded); everything else is redacted and checked as before.
+            const { result: textOnly, images } = setImagesAside(result);
             // The data also goes into the text, built from this final, redacted copy, so the sink check covers it.
             const final = withDataInText(
               withFailureInForm(
-                JSON.parse(JSON.stringify(redactDeep(redactDeep(result, redactor), redactor))) as GatewayToolResult,
+                JSON.parse(JSON.stringify(redactDeep(redactDeep(textOnly, redactor), redactor))) as GatewayToolResult,
               ),
             );
             // A withheld batch never reads as if nothing happened: its rows may have been carried out.
-            if (!leaksSecret(final, redactor)) return final;
+            if (!leaksSecret(final, redactor)) return putImagesBack(final, images);
             return isBatchTool(toolName) ? withheldBatchResult() : withheldResult();
           },
         ),
@@ -579,7 +597,8 @@ function buildGateway(options: ZendeskGatewayOptions, credentials: GatewayCreden
       const text = tool.returnsUpstreamContent ? `${summary} ${UNTRUSTED_CONTENT_NOTE}` : summary;
       // A batch in which every row certainly failed is an error, with its outcome per row kept for the host's log.
       if (batch && batchChangedNothing(batch)) return { ...jsonResult(text, data), isError: true };
-      return jsonResult(text, data);
+      const shown = shownContentOf(data);
+      return shown ? { ...jsonResult(text, data), shown: [...shown] } : jsonResult(text, data);
     } catch (error) {
       if (error instanceof ActAsRefusedError) return actAsRefused(error.refusal);
       return errorResult(formatUnknownError(error, redactor), failureMetadata(error));
@@ -600,6 +619,35 @@ function actAsRefused(refusal: ActAsRefusal): GatewayToolResult {
 
 /** One gateway instance, as returned by createZendeskGateway. */
 export type ZendeskGateway = ReturnType<typeof createZendeskGateway>;
+
+/** Placeholder text an image stands as while the rest of the result is redacted. */
+const IMAGE_SLOT = '\u0000image\u0000';
+const SHOWN_IMAGE_TYPE = /^image\/(jpeg|png|gif|webp)$/;
+
+/** The result with each shown image replaced by a placeholder text, and the images in order. */
+function setImagesAside(result: GatewayToolResult): { result: GatewayToolResult; images: GatewayImageContent[] } {
+  const images: GatewayImageContent[] = [];
+  if (!Array.isArray(result.shown)) return { result, images };
+  const shown = result.shown.map(block => {
+    if (block.type === 'image' && typeof block.data === 'string' && SHOWN_IMAGE_TYPE.test(block.mimeType)) {
+      images.push({ type: 'image', data: block.data, mimeType: block.mimeType });
+      return { type: 'text' as const, text: IMAGE_SLOT };
+    }
+    return block;
+  });
+  return { result: { ...result, shown }, images };
+}
+
+function putImagesBack(result: GatewayToolResult, images: GatewayImageContent[]): GatewayToolResult {
+  if (!Array.isArray(result.shown)) return result;
+  let next = 0;
+  return {
+    ...result,
+    shown: result.shown.flatMap(block =>
+      block.type === 'text' && block.text === IMAGE_SLOT ? (next < images.length ? [images[next++]!] : []) : [block],
+    ),
+  };
+}
 
 /** The data as it came; callTool redacts it and only then copies it as JSON. */
 function jsonResult(text: string, structuredContent: unknown): GatewayToolResult {

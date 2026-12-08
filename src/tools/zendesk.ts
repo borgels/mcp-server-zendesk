@@ -87,6 +87,14 @@ import {
   slaRiskOutputShape,
   slaRiskShape,
 } from '../zendesk/insights.js';
+import {
+  getArticleShape,
+  getHelpCenterArticle,
+  shownContentOf,
+  showAttachment,
+  showAttachmentShape,
+  UPLOADS,
+} from '../zendesk/attachments.js';
 import type { FunctionId } from '../functions.js';
 import { batchChangedNothing, batchItems, batchOutputShape, batchSummary, type BatchOutcome } from '../batch.js';
 import { checkInputPolicy, checkToolPolicy, isToolDisabled, redactInScope, runInCallScope, validatePolicyConfig } from '../zendesk/policy.js';
@@ -537,6 +545,40 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     handler: async (client, input) => searchHelpCenter(client, input),
   }),
   defineTool({
+    name: 'zendesk_show_attachment',
+    title: 'Show Attachment (Zendesk)',
+    description:
+      "Show one attachment of a ticket in the conversation, so you can look at it: a JPEG, PNG, GIF or WebP image (up to 3 MB) comes back as an image, a text file (up to 256 KB) as text. Other files (PDFs, Office files) and larger ones are described with their name, type and size, to be opened in Zendesk. The attachment ids are in zendesk_get_ticket with includeComments.",
+    inputShape: showAttachmentShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Read the attachment.',
+    upstream: [
+      ...PERSON_READ_LOOKUPS,
+      TICKET_READ,
+      { access: 'read', method: 'GET', path: '/tickets/{ticketId}/comments' },
+      // The attachment's content_url, on Zendesk's own hosts only (zendesk.com, zdusercontent.com).
+      { access: 'read', method: 'GET', path: '{contentUrl}' },
+    ],
+    functions: [],
+    handler: async (client, input) => showAttachment(client, input),
+  }),
+  defineTool({
+    name: 'zendesk_get_help_center_article',
+    title: 'Get Help Center Article (Zendesk)',
+    description: 'The whole text of one Help Center article, as plain text, with its title and address, e.g. to answer from it or quote it in a reply.',
+    inputShape: getArticleShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched the article.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/help_center/articles/{articleId}' },
+      { access: 'read', method: 'GET', path: '/help_center/{locale}/articles/{articleId}' },
+    ],
+    functions: [],
+    handler: async (client, input) => getHelpCenterArticle(client, input),
+  }),
+  defineTool({
     name: 'zendesk_get_job_status',
     title: 'Get Job Status (Zendesk)',
     description: 'How a background job is going, such as a merge: queued, working, completed or failed.',
@@ -558,7 +600,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: APPEND_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Created ticket.',
-    upstream: [...PERSON_WRITE_LOOKUPS, { access: 'write', method: 'POST', path: '/tickets' }],
+    upstream: [...PERSON_WRITE_LOOKUPS, UPLOADS, { access: 'write', method: 'POST', path: '/tickets' }],
     // Creating a ticket is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => createTicket(client, input),
@@ -573,7 +615,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Added the comment.',
-    upstream: [...PERSON_WRITE_LOOKUPS, TICKET_READ, TICKET_CHANGE],
+    upstream: [...PERSON_WRITE_LOOKUPS, TICKET_READ, UPLOADS, TICKET_CHANGE],
     // A reply is none of the business functions (src/functions.ts).
     functions: [],
     handler: async (client, input) => replyTicket(client, input),
@@ -954,7 +996,9 @@ export const OUTPUT_NOT_IN_FORM_NOTE =
  * SDK's own server).
  */
 export function mcpToolResult(tool: ToolDefinition, data: unknown) {
-  const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: compactJson(data) }];
+  const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+    { type: 'text', text: compactJson(data) },
+  ];
   // A batch says first what happened to its rows (src/batch.ts). It is an error only when every row certainly failed.
   const batch = asBatchOutcome(tool, data);
   if (batch) {
@@ -967,6 +1011,8 @@ export function mcpToolResult(tool: ToolDefinition, data: unknown) {
   if (tool.returnsUpstreamContent) {
     content.push({ type: 'text', text: UNTRUSTED_RESULT_NOTE });
   }
+  // An attachment to show (zendesk_show_attachment): after the data, an image or text behind its caption.
+  content.push(...(shownContentOf(data) ?? []));
   if (!tool.outputSchema) return { content };
   if (!tool.outputSchema.safeParse(data).success) {
     return { isError: true, content: [{ type: 'text' as const, text: OUTPUT_NOT_IN_FORM_NOTE }, ...content] };

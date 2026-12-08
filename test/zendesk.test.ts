@@ -107,7 +107,16 @@ describe('reading a ticket', () => {
             public: true,
             body: 'It is on fire.',
             createdAt: '2026-11-20T22:55:29Z',
-            attachments: [{ id: '498483', fileName: 'photo.png', contentType: 'image/png', size: 2532 }],
+            attachments: [
+              {
+                id: '498483',
+                fileName: 'photo.png',
+                contentType: 'image/png',
+                size: 2532,
+                contentUrl: expect.any(String) as unknown as string,
+                inline: false,
+              },
+            ],
           },
         ],
         authors: [{ id: '20978392', name: 'Jane Doe', role: 'end-user' }],

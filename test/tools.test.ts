@@ -196,6 +196,8 @@ describe('gateway export', () => {
       ['preview_macro', 'read', true],
       ['list_ticket_fields', 'read', true],
       ['search_help_center', 'read', true],
+      ['show_attachment', 'read', true],
+      ['get_help_center_article', 'read', true],
       ['get_job_status', 'read', true],
       ['create_ticket', 'write', false],
       ['reply_ticket', 'destructive', false],
