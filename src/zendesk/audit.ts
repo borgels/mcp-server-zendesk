@@ -187,6 +187,11 @@ export function auditTarget(input: unknown): Record<string, unknown> | undefined
     const choice = value[field];
     if (typeof choice === 'boolean' || (typeof choice === 'string' && CHOICE_VALUES.has(choice))) target[field] = choice;
   }
+  // How many people a change adds to or removes from the CCs and followers (who they are is not logged).
+  for (const field of ['addCcs', 'removeCcs', 'addFollowers', 'removeFollowers', 'ccs']) {
+    if (Array.isArray(value[field])) target[`${field}Count`] = (value[field] as unknown[]).length;
+  }
+  if (typeof value.note === 'string') target.note = true;
   // Which fields a change sets that decide who can see what (their values are ids or lists, logged as present only).
   if (value.organizationId !== undefined || value.domainNames !== undefined) {
     target.accessFields = ['organizationId', 'domainNames'].filter(field => value[field] !== undefined);

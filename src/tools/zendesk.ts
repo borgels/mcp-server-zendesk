@@ -582,7 +582,7 @@ export const ZENDESK_TOOLS: ToolDefinition[] = [
     name: 'zendesk_update_ticket',
     title: 'Update Ticket (Zendesk)',
     description:
-      'Change a ticket: status, priority, type, subject, assignee, group, tags (add or remove), requester, organization, custom fields or due date. Requires write access on this instance; confirm with the user before changing.',
+      'Change a ticket: status, priority, type, subject, assignee, group, tags (add or remove), requester, organization, custom fields, due date, CCs and followers, and add an internal note in the same change (to escalate with the reason in one call). Adding a CC or a new requester needs newRecipient: true. Requires write access on this instance; confirm with the user before changing.',
     inputShape: updateTicketShape,
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,

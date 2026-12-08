@@ -36,6 +36,11 @@
   (unsolved tickets per agent) and `zendesk_customer_history` (a customer's or
   organization's tickets over time). They use search count, search export
   and show_many, read at most 2,000 tickets and say when they did not read all.
+- Escalate in one call: `zendesk_update_ticket` takes `note` (an internal note
+  in the same change, written as the person) and `addCcs`, `removeCcs`,
+  `addFollowers` and `removeFollowers` (user ids or emails);
+  `zendesk_create_ticket` takes `ccs`. A new CC needs `newRecipient: true`.
+  Ticket summaries now have `ccIds` and `followerIds`.
 
 ## 0.2.0
 
