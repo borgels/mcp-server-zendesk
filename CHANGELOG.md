@@ -23,6 +23,11 @@
   explicit yes fields and which access fields a change sets (a requester's
   email only as a hash). `zendesk_reply_ticket` is annotated destructive: a
   public reply cannot be taken back.
+- A connection shared by several instances: the gateway takes
+  `currentRefreshToken` (read before every renewal, so an instance renews with
+  the newest refresh token, and tried once more when Zendesk refused the old
+  one and the host holds a newer one) and `renewalLock` (runs each renewal
+  under the host's own lock for the connection).
 
 ## 0.2.0
 
