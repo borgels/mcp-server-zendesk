@@ -41,6 +41,14 @@
   `addFollowers` and `removeFollowers` (user ids or emails);
   `zendesk_create_ticket` takes `ccs`. A new CC needs `newRecipient: true`.
   Ticket summaries now have `ccIds` and `followerIds`.
+- Attachments: `zendesk_get_ticket` gives each attachment's `contentUrl`;
+  `zendesk_show_attachment` shows an image as an image and a text file as
+  text (size limits; Zendesk's own hosts only; the credentials never follow a
+  redirect to the file host; a file that holds the key is not shown).
+  `zendesk_reply_ticket` and `zendesk_create_ticket` take `attachments`
+  (uploaded with `POST /uploads`). Gateway results carry `shown` for the host
+  to add after `content`, with image data passed on unchanged.
+- `zendesk_get_help_center_article`: the whole text of an article.
 
 ## 0.2.0
 

@@ -203,7 +203,23 @@ export interface UpstreamClient {
   post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T>;
   patch<T>(path: string, body?: unknown): Promise<T>;
   put<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T>;
+  /** Read a file at an address Zendesk gave (an attachment's content_url), at most `maxBytes` (see ZendeskClient.download). */
+  download(url: string, maxBytes: number): Promise<DownloadedFile>;
+  /** Send a file's bytes in a POST (an upload), sent once and never retried (see ZendeskClient.postBinary). */
+  postBinary<T>(path: string, bytes: Uint8Array, contentType: string, query?: Record<string, QueryValue>): Promise<T>;
 }
+
+/** A file read with download(): its bytes and the content type the server gave. */
+export interface DownloadedFile {
+  bytes: Uint8Array;
+  contentType: string | null;
+}
+
+/** Hosts a file may be read from: the account's own Zendesk host, and Zendesk's file host for signed addresses. */
+export const FILE_HOST_SUFFIXES: readonly string[] = ['zendesk.com', 'zdusercontent.com'];
+/** At most this many redirects are followed when reading a file (Zendesk sends a file to a signed address). */
+const MAX_FILE_REDIRECTS = 2;
+export const FILE_HOST_REFUSED = 'Refused: the file is not on a Zendesk address, so it was not read.';
 
 /**
  * A view of the client that only allows GET. A read-only tool that needs a
@@ -216,9 +232,11 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
   };
   return {
     get: (path, query) => client.get(path, query),
+    download: (url, maxBytes) => client.download(url, maxBytes),
     post: refuse('POST'),
     patch: refuse('PATCH'),
     put: refuse('PUT'),
+    postBinary: refuse('POST'),
   };
 }
 
@@ -340,6 +358,59 @@ export class ZendeskClient implements UpstreamClient {
     return this.request<T>('PUT', this.buildUrl(path, query), body);
   }
 
+  /**
+   * POST a file's bytes (Zendesk's uploads) with its content type. Sent once, never retried; with OAuth a 401 renews
+   * the token and sends it once more, as for every request.
+   */
+  async postBinary<T>(path: string, bytes: Uint8Array, contentType: string, query?: Record<string, QueryValue>): Promise<T> {
+    return this.request<T>('POST', this.buildUrl(path, query), { bytes, contentType });
+  }
+
+  /**
+   * Read a file at an address Zendesk gave (an attachment's `content_url`), at most `maxBytes`. Only https addresses on
+   * Zendesk's hosts (FILE_HOST_SUFFIXES; loopback for local mocks) are read. The credentials go only to the account's
+   * own host (the origin of the base URL), never elsewhere: Zendesk answers a private file with a redirect to a signed
+   * address on its file host, which is followed without them, at most twice and only to Zendesk's hosts.
+   */
+  async download(url: string, maxBytes: number): Promise<DownloadedFile> {
+    if (!this.baseUrl) throw new Error('Missing ZENDESK_SUBDOMAIN. Set it in the MCP server environment.');
+    const own = new URL(this.baseUrl).origin;
+    let target = fileUrl(url);
+    for (let hop = 0; ; hop += 1) {
+      const authorised = target.origin === own;
+      const token = authorised && this.oauth ? await this.accessToken() : undefined;
+      const headers: Record<string, string> = { Accept: '*/*', 'User-Agent': USER_AGENT };
+      if (authorised) headers[API_KEY_HEADER] = this.headers(token)[API_KEY_HEADER] as string;
+      const answer = await this.execute<{ file: DownloadedFile } | { redirect: string | null }>('GET', target.toString(), { method: 'GET', headers }, async response => {
+        if (isRedirect(response.status)) {
+          const location = response.headers.get('location');
+          await discardBody(response);
+          return { redirect: location };
+        }
+        if (!response.ok) {
+          await discardBody(response);
+          throw new ZendeskHttpError({
+            status: response.status,
+            url: describeUrl(target.toString()),
+            retryAfter: response.headers.get('retry-after') ?? undefined,
+            requestId: requestIdFrom(response.headers),
+          });
+        }
+        const declared = Number(response.headers.get('content-length') ?? 0);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          await discardBody(response);
+          throw new Error(`The file is larger than ${maxBytes} bytes, so it was not read.`);
+        }
+        const read = await readUpTo(response, maxBytes);
+        if (read.exceeded) throw new Error(`The file is larger than ${maxBytes} bytes, so it was not read.`);
+        return { file: { bytes: read.bytes, contentType: response.headers.get('content-type') } };
+      });
+      if ('file' in answer) return answer.file;
+      if (!answer.redirect || hop >= MAX_FILE_REDIRECTS) throw new Error('Zendesk did not give the file; nothing was read.');
+      target = fileUrl(new URL(answer.redirect, target).toString());
+    }
+  }
+
   buildUrl(path: string, query?: Record<string, QueryValue>): string {
     if (!this.baseUrl) {
       throw new Error('Missing ZENDESK_SUBDOMAIN. Set it in the MCP server environment.');
@@ -369,14 +440,17 @@ export class ZendeskClient implements UpstreamClient {
     };
   }
 
-  private async request<T>(method: HttpMethod, url: string, body?: unknown): Promise<T> {
+  private async request<T>(method: HttpMethod, url: string, body?: unknown | { bytes: Uint8Array; contentType: string }): Promise<T> {
     // With OAuth, a 401 means the access token was not accepted and nothing was done: renew it once and send again.
     // Nothing else is ever sent twice (a write is sent once, see execute()).
     for (let attempt = 1; ; attempt += 1) {
       const token = this.oauth ? await this.accessToken() : undefined;
       const headers = this.headers(token);
       const init: RequestInit = { method, headers };
-      if (body !== undefined) {
+      if (isBinaryBody(body)) {
+        headers['Content-Type'] = body.contentType;
+        init.body = body.bytes;
+      } else if (body !== undefined) {
         headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(body);
       }
@@ -732,6 +806,27 @@ class Semaphore {
       }
     };
   }
+}
+
+function isBinaryBody(body: unknown): body is { bytes: Uint8Array; contentType: string } {
+  return typeof body === 'object' && body !== null && (body as { bytes?: unknown }).bytes instanceof Uint8Array;
+}
+
+/** An address a file may be read from (FILE_HOST_SUFFIXES over https, or loopback); refused otherwise. */
+function fileUrl(value: string): URL {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(FILE_HOST_REFUSED);
+  }
+  const host = url.hostname.toLowerCase();
+  if (url.username || url.password) throw new Error(FILE_HOST_REFUSED);
+  if (isLocalHost(host) && (url.protocol === 'http:' || url.protocol === 'https:')) return url;
+  if (url.protocol !== 'https:' || !FILE_HOST_SUFFIXES.some(suffix => host === suffix || host.endsWith(`.${suffix}`))) {
+    throw new Error(FILE_HOST_REFUSED);
+  }
+  return url;
 }
 
 function isRedirect(status: number): boolean {

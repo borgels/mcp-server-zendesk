@@ -182,6 +182,8 @@ const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
   count_tickets: { from: '2026-11-01', groupBy: 'tag' },
   agent_workload: { groupId: '5' },
   customer_history: { organizationId: '21' },
+  show_attachment: { ticketId: '5', attachmentId: '7' },
+  get_help_center_article: { articleId: '9' },
   list_views: { includeCounts: true },
   view_tickets: { viewId: '7' },
   list_satisfaction_ratings: { score: 'bad', since: '2026-11-01' },
@@ -210,6 +212,7 @@ const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
 
 /** Answers a tool needs to go through to its write; every other request gets `{ ok: true }`. */
 const SAMPLE_ANSWERS: Record<string, unknown> = {
+  show_attachment: { comments: [{ attachments: [{ id: 7, file_name: 'a.pdf', content_type: 'application/pdf', size: 10 }] }] },
   apply_macro: { result: { ticket: { status: 'solved' }, comment: { body: 'Done', public: true } } },
   update_user: { user: { id: 11, role: 'end-user' } },
   merge_tickets: { tickets: [{ id: 101, requester_id: 1 }, { id: 102, requester_id: 1 }], job_status: { id: 'abc', status: 'queued' } },
