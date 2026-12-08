@@ -176,6 +176,14 @@ jobs:
             echo "$spec is already on npm; skipping npm publish."
             exit 0
           fi
+          # Trusted publishing needs a package that exists on npm with this
+          # workflow configured as its publisher; without either, npm only says
+          # ENEEDAUTH. Say what is missing instead.
+          name="$(node -p 'require("./package.json").name')"
+          if ! npm view "$name" name >/dev/null 2>&1; then
+            echo "::error::$name is not on npm yet. Publish the first version by hand (see the header of release.yml), then re-run this job."
+            exit 1
+          fi
           tarballs=("$RUNNER_TEMP"/package/*.tgz)
           if [ "${#tarballs[@]}" -ne 1 ]; then
             echo "::error::expected one tarball, found ${#tarballs[@]}"
@@ -185,8 +193,11 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             tag_args=(--tag next)
           fi
-          npx --yes "npm@${NPM_VERSION}" publish "${tarballs[0]}" \
-            --access public --ignore-scripts "${tag_args[@]}"
+          if ! npx --yes "npm@${NPM_VERSION}" publish "${tarballs[0]}" \
+            --access public --ignore-scripts "${tag_args[@]}"; then
+            echo "::error::npm refused the publish. If it said ENEEDAUTH, configure the trusted publisher for $name (step 3 in the header of release.yml) and re-run this job."
+            exit 1
+          fi
 
       # The registry reads mcpName from the published npm package.
       - name: Publish to the MCP Registry

@@ -57,6 +57,10 @@
 - A macro that assigns to, follows as or CCs the current user can be applied
   and previewed for a person: the person takes the connected user's place.
   One that writes the current user's details into the reply is still refused.
+- README quick start shows `ZENDESK_EMAIL` with an API token, and that changes
+  need `ZENDESK_ENABLE_WRITES=true`. The release workflow says what is missing
+  when the package is not on npm yet or npm does not trust the workflow,
+  instead of only `ENEEDAUTH`.
 
 ## 0.2.0
 

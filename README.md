@@ -52,7 +52,12 @@ No tool deletes anything. Not yet covered (issues welcome): attachments on repli
 
 ## Quick start
 
-Requires Node.js 22 or later, your Zendesk subdomain and an OAuth access token, or an API token and the email of its user (Admin Center > Apps and integrations > APIs). Zendesk is retiring API tokens (they stop working on 30 April 2027); prefer OAuth.
+Requires Node.js 22 or later and your Zendesk subdomain (`acme` for `acme.zendesk.com`), plus one of:
+
+- an **OAuth access token**: set `ZENDESK_API_KEY` to it and leave `ZENDESK_EMAIL` unset; or
+- an **API token** (Admin Center > Apps and integrations > APIs > Zendesk API): set `ZENDESK_API_KEY` to the token and `ZENDESK_EMAIL` to the email of the agent or admin it belongs to. Zendesk is retiring API tokens (they stop working on 30 April 2027); prefer OAuth.
+
+Changes are off until `ZENDESK_ENABLE_WRITES=true`.
 
 ```bash
 npx mcp-server-zendesk
@@ -70,8 +75,9 @@ npm run build
 Claude Code:
 
 ```bash
+# With an API token (leave out ZENDESK_EMAIL for an OAuth token):
 claude mcp add zendesk \
-  --env ZENDESK_SUBDOMAIN=<subdomain> --env ZENDESK_API_KEY=<token> \
+  --env ZENDESK_SUBDOMAIN=<subdomain> --env ZENDESK_EMAIL=<you@example.com> --env ZENDESK_API_KEY=<token> \
   -- npx -y mcp-server-zendesk
 ```
 
@@ -85,6 +91,7 @@ Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio
       "args": ["-y", "mcp-server-zendesk"],
       "env": {
         "ZENDESK_SUBDOMAIN": "<subdomain>",
+        "ZENDESK_EMAIL": "<you@example.com>",
         "ZENDESK_API_KEY": "<token>"
       }
     }
@@ -100,6 +107,7 @@ Images are published to `ghcr.io/borgels/mcp-server-zendesk`: `latest` and the c
 TOKEN=$(openssl rand -hex 32); echo "$TOKEN"
 docker run -d --name zendesk-mcp -p 127.0.0.1:3000:3000 \
   -e ZENDESK_SUBDOMAIN=<subdomain> \
+  -e ZENDESK_EMAIL=<you@example.com> \
   -e ZENDESK_API_KEY=<token> \
   -e MCP_HTTP_TOKEN="$TOKEN" \
   ghcr.io/borgels/mcp-server-zendesk:latest
@@ -286,7 +294,7 @@ Project layout:
 2. Tag the merged commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`. Every version gets its tag, also one that is only used embedded, so each published or vendored package can be traced to its commit.
 3. `release.yml` tests, packs and publishes the tarball to npm through trusted publishing (no stored token; npm adds provenance when the repository is public), then publishes `server.json` to the MCP Registry. Versions already on npm or in the registry are skipped, so a failed run can be re-run. Pre-release tags (`vX.Y.Z-rc.1`) go to the npm dist-tag `next` and not to the registry. `publish.yml` pushes the `vX.Y.Z` image.
 
-The first version of a new package is published by hand; see the header of `.github/workflows/release.yml` (and [docs/NEW-SERVER.md](docs/NEW-SERVER.md)).
+The first version of a new package is published by hand, and only then can npm trust this workflow; see the header of `.github/workflows/release.yml` (and [docs/NEW-SERVER.md](docs/NEW-SERVER.md)). Until then the npm step stops with an error that says so.
 
 ## License
 
