@@ -1,5 +1,5 @@
 import { z } from 'zod/v4';
-import { actingUserId } from './acting.js';
+import { actingPerson, assertPersonMay, maySeeTicket } from './acting.js';
 import { rowWrite, runBatch, type BatchOutcome } from '../batch.js';
 import { formatUnknownError, nestedFailuresAsStatus, nestedFailureText } from '../errors.js';
 import { encodePathParam } from '../path-params.js';
@@ -64,12 +64,14 @@ export async function searchUsers(
 }
 
 export async function getUser(client: UpstreamClient, input: { userId: string; includeTickets?: boolean }) {
+  const person = await actingPerson(client);
   const user = toUserSummary(record(await client.get(userPath(input.userId))).user);
   if (!input.includeTickets) return { user };
   const tickets = await client
     .get(`${userPath(input.userId)}/tickets/requested`, { sort_by: 'updated_at', sort_order: 'desc', per_page: 25 })
     .then(
-      body => list(record(body).tickets).map(toTicketSummary),
+      // For a person, only the tickets they may see.
+      body => list(record(body).tickets).map(toTicketSummary).filter(ticket => maySeeTicket(person, ticket)),
       (error: unknown) => ({ error: nestedFailureText(error) }),
     );
   return { user, tickets };
@@ -113,7 +115,8 @@ function userBody(input: UserFields): Record<string, unknown> {
 /** A customer (end user). Agents and administrators are made in Zendesk itself: the role is always end-user. */
 export async function createUser(client: UpstreamClient, input: UserFields & { name: string; email?: string }) {
   const user = { ...userBody(input), ...(input.email ? { email: input.email } : {}), role: 'end-user' };
-  await actingUserId(client);
+  const person = await actingPerson(client);
+  await assertPersonMay(client, person, { endUser: { organizationId: input.organizationId ?? null } });
   return { user: toUserSummary(record(await client.post('/users', { user })).user) };
 }
 
@@ -124,9 +127,12 @@ export const NOT_A_CUSTOMER =
 export async function updateUser(client: UpstreamClient, input: UserFields & { userId: string }) {
   const user = userBody(input);
   if (Object.keys(user).length === 0) throw new Error('Nothing to change: give at least one field.');
-  await actingUserId(client);
+  const person = await actingPerson(client);
   const current = record(record(await client.get(userPath(input.userId))).user);
   if (current.role !== 'end-user') throw new Error(NOT_A_CUSTOMER);
+  // The person's role must allow changing this customer, and, when the change moves them, the organization moved to.
+  await assertPersonMay(client, person, { endUser: { organizationId: idText(current.organization_id) } });
+  if (input.organizationId !== undefined) await assertPersonMay(client, person, { endUser: { organizationId: input.organizationId } });
   return { user: toUserSummary(record(await client.put(userPath(input.userId), { user })).user) };
 }
 
@@ -144,12 +150,14 @@ export async function searchOrganizations(client: UpstreamClient, input: { name?
 }
 
 export async function getOrganization(client: UpstreamClient, input: { organizationId: string; includeTickets?: boolean }) {
+  const person = await actingPerson(client);
   const organization = toOrganizationSummary(record(await client.get(organizationPath(input.organizationId))).organization);
   if (!input.includeTickets) return { organization };
   const tickets = await client
     .get(`${organizationPath(input.organizationId)}/tickets`, { sort_by: 'updated_at', sort_order: 'desc', per_page: 25 })
     .then(
-      body => list(record(body).tickets).map(toTicketSummary),
+      // For a person, only the tickets they may see.
+      body => list(record(body).tickets).map(toTicketSummary).filter(ticket => maySeeTicket(person, ticket)),
       (error: unknown) => ({ error: nestedFailureText(error) }),
     );
   return { organization, tickets };
@@ -197,7 +205,7 @@ function organizationBody(input: OrganizationFields): Record<string, unknown> {
  * create answers with the whole record.
  */
 export async function createOrganization(client: UpstreamClient, input: OrganizationFields & { name: string }) {
-  await actingUserId(client);
+  await assertPersonMay(client, await actingPerson(client), { organizations: true });
   return postOrganization(client, input);
 }
 
@@ -214,7 +222,7 @@ export async function createOrganizations(
 ): Promise<BatchOutcome> {
   const key = (name: string) => name.trim().toLowerCase();
   // The person is resolved once, before any row: a refusal sends nothing.
-  await actingUserId(client);
+  await assertPersonMay(client, await actingPerson(client), { organizations: true });
   return runBatch(input.items, {
     // Zendesk refuses a second organization with the same name; two rows with one name would fail half-way.
     check: (row, index) =>
@@ -227,7 +235,7 @@ export async function createOrganizations(
 export async function updateOrganization(client: UpstreamClient, input: OrganizationFields & { organizationId: string }) {
   const organization = organizationBody(input);
   if (Object.keys(organization).length === 0) throw new Error('Nothing to change: give at least one field.');
-  await actingUserId(client);
+  await assertPersonMay(client, await actingPerson(client), { organizations: true });
   const answer = record(await client.put(organizationPath(input.organizationId), { organization }));
   return { organization: toOrganizationSummary(answer.organization) };
 }

@@ -1,8 +1,18 @@
 import { z } from 'zod/v4';
-import { rowWrite, runBatch, type BatchOutcome } from '../batch.js';
+import { BatchRowNotSentError, rowWrite, runBatch, type BatchOutcome } from '../batch.js';
 import { formatUnknownError, nestedFailuresAsStatus, nestedFailureText } from '../errors.js';
 import { encodePathParam } from '../path-params.js';
-import { actingUserId } from './acting.js';
+import {
+  accessTerms,
+  actingPerson,
+  assertPersonMay,
+  isRestricted,
+  maySeeTicket,
+  ownershipOf,
+  PersonAccessError,
+  ticketForPerson,
+  type ActingPerson,
+} from './acting.js';
 import type { UpstreamClient } from './client.js';
 import {
   count,
@@ -68,7 +78,7 @@ export const searchTicketsShape = {
   assignee: z
     .union([z.literal('me'), z.literal('none'), idSchema])
     .optional()
-    .describe('"me" for the connected user, "none" for unassigned, or an agent\'s user id.'),
+    .describe('"me" for the person the call is made for (else the connected user), "none" for unassigned, or an agent\'s user id.'),
   groupId: idSchema.optional().describe('Only this group.'),
   organizationId: idSchema.optional().describe('Only this organization.'),
   requester: z.string().trim().min(1).max(254).optional().describe("Requester's email address or user id."),
@@ -103,11 +113,15 @@ type SearchTicketsInput = {
   perPage?: number;
 };
 
-/** The Zendesk search query for the filters: `type:ticket` and one term per filter. */
-export function ticketQuery(input: SearchTicketsInput): string {
-  const terms = ['type:ticket'];
+/**
+ * The Zendesk search query for the filters: `type:ticket` and one term per filter. `me` is the person the call is made
+ * for when there is one (Zendesk's own `me` is the connected user), and `access` limits the search to the tickets the
+ * person may see (accessTerms).
+ */
+export function ticketQuery(input: SearchTicketsInput, person?: ActingPerson, access: readonly string[] = []): string {
+  const terms = ['type:ticket', ...access];
   if (input.status?.length) terms.push(...input.status.map(status => `status:${status}`));
-  if (input.assignee) terms.push(`assignee:${input.assignee}`);
+  if (input.assignee) terms.push(`assignee:${input.assignee === 'me' && person ? person.id : input.assignee}`);
   if (input.groupId) terms.push(`group:${input.groupId}`);
   if (input.organizationId) terms.push(`organization:${input.organizationId}`);
   if (input.requester) terms.push(`requester:${searchValue(input.requester)}`);
@@ -121,24 +135,33 @@ export function ticketQuery(input: SearchTicketsInput): string {
   return terms.join(' ');
 }
 
+/** Only the tickets the person may see; `removed` tells whether any were left out. */
+export function visibleTickets(person: ActingPerson | undefined, tickets: TicketSummary[]): { tickets: TicketSummary[]; removed: boolean } {
+  const kept = tickets.filter(ticket => maySeeTicket(person, ticket));
+  return { tickets: kept, removed: kept.length !== tickets.length };
+}
+
 export async function searchTickets(client: UpstreamClient, input: SearchTicketsInput) {
   const page = input.page ?? 1;
+  const person = await actingPerson(client);
+  const access = accessTerms(person);
+  if (access === null) return { tickets: [], count: 0, nextPage: null };
   const body = record(
     await client.get('/search', {
-      query: ticketQuery(input),
+      query: ticketQuery(input, person, access),
       sort_by: input.sortBy ?? 'updated_at',
       sort_order: input.sortOrder ?? 'desc',
       page,
       per_page: input.perPage ?? 25,
     }),
   );
-  return {
-    tickets: list(body.results)
+  const found = visibleTickets(
+    person,
+    list(body.results)
       .filter(result => record(result).result_type === undefined || record(result).result_type === 'ticket')
       .map(toTicketSummary),
-    count: count(body.count),
-    nextPage: nextPage(body, page),
-  };
+  );
+  return { tickets: found.tickets, count: found.removed ? null : count(body.count), nextPage: nextPage(body, page) };
 }
 
 const MAX_COMMENTS = 100;
@@ -185,7 +208,10 @@ export async function getTicket(
   input: { ticketId: string; includeComments?: boolean; commentOrder?: 'asc' | 'desc' },
 ): Promise<unknown> {
   const path = ticketPath(input.ticketId);
-  const ticket = nestedFailuresAsStatus(await client.get(path));
+  const person = await actingPerson(client);
+  const answer = await client.get(path);
+  if (!maySeeTicket(person, ownershipOf(record(record(answer).ticket)))) throw new PersonAccessError('ticket');
+  const ticket = nestedFailuresAsStatus(answer);
   if (!input.includeComments) return ticket;
   // A combined read: the ticket is returned even when its comments cannot be read; the failure is kept as status only.
   const comments = await client
@@ -195,13 +221,17 @@ export async function getTicket(
 }
 
 export async function getTicketMetrics(client: UpstreamClient, input: { ticketId: string }): Promise<unknown> {
+  const person = await actingPerson(client);
+  if (isRestricted(person)) await ticketForPerson(client, person, ticketPath(input.ticketId));
   return nestedFailuresAsStatus(await client.get(`${ticketPath(input.ticketId)}/metrics`));
 }
 
 /** Counts for the queue, each from Zendesk's search count; one count that fails is null, the rest are kept. */
 export async function queueOverview(client: UpstreamClient, input: { groupId?: string }, now: Date = new Date()) {
   const since = daysAgo(7, now);
-  const scope = input.groupId ? `type:ticket group:${input.groupId}` : 'type:ticket';
+  const person = await actingPerson(client);
+  const access = accessTerms(person);
+  const scope = ['type:ticket', ...(access ?? []), ...(input.groupId ? [`group:${input.groupId}`] : [])].join(' ');
   const queries = {
     new: `${scope} status:new`,
     open: `${scope} status:open`,
@@ -214,6 +244,8 @@ export async function queueOverview(client: UpstreamClient, input: { groupId?: s
   } as const;
   const entries = await Promise.all(
     Object.entries(queries).map(async ([key, query]) => {
+      // A person who may see no tickets has none in any count.
+      if (access === null) return [key, 0] as const;
       try {
         return [key, count(record(await client.get('/search/count', { query })).count)] as const;
       } catch {
@@ -230,6 +262,11 @@ export async function satisfactionRatings(
   input: { score?: string; since?: string; until?: string; page?: number; perPage?: number },
 ) {
   const page = input.page ?? 1;
+  const person = await actingPerson(client);
+  // A rating names the ticket's agent and group, not its requester or organization: for a person who sees only the
+  // tickets they requested or their organizations' tickets, ratings cannot be limited, so they are not read.
+  const kind = person?.access.kind ?? 'all';
+  if (kind === 'requested' || kind === 'organization') throw new PersonAccessError('ratings');
   const seconds = (day: string | undefined, endOfDay = false) =>
     day ? Math.floor(Date.parse(`${day}T${endOfDay ? '23:59:59' : '00:00:00'}Z`) / 1000) : undefined;
   const body = record(
@@ -243,7 +280,17 @@ export async function satisfactionRatings(
     }),
   );
   return {
-    ratings: list(body.satisfaction_ratings).map(value => {
+    ratings: list(body.satisfaction_ratings)
+      .filter(value => {
+        const rating = record(value);
+        return maySeeTicket(person, {
+          assigneeId: idText(rating.assignee_id),
+          groupId: idText(rating.group_id),
+          requesterId: null,
+          organizationId: null,
+        });
+      })
+      .map(value => {
       const rating = record(value);
       return {
         id: idText(rating.id) ?? '',
@@ -298,6 +345,7 @@ export async function viewTickets(
   input: { viewId: string; page?: number; perPage?: number; sortBy?: string; sortOrder?: string },
 ) {
   const page = input.page ?? 1;
+  const person = await actingPerson(client);
   const body = record(
     await client.get(`/views/${encodePathParam(input.viewId, 'viewId')}/tickets`, {
       page,
@@ -306,7 +354,9 @@ export async function viewTickets(
       sort_order: input.sortOrder,
     }),
   );
-  return { tickets: list(body.tickets).map(toTicketSummary), count: count(body.count), nextPage: nextPage(body, page) };
+  // A view is the connected user's; for a person it shows only the tickets they may see.
+  const found = visibleTickets(person, list(body.tickets).map(toTicketSummary));
+  return { tickets: found.tickets, count: found.removed || isRestricted(person) ? null : count(body.count), nextPage: nextPage(body, page) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -362,10 +412,13 @@ export async function createTicket(client: UpstreamClient, input: CreateTicketIn
   if (input.requesterEmail && input.requesterId) {
     throw new Error('Give the requester as an email or as a user id, not both.');
   }
-  const actor = await actingUserId(client);
+  const isPublic = input.public ?? true;
+  const person = await actingPerson(client);
+  await assertPersonMay(client, person, { publicComment: isPublic });
+  const actor = person?.id;
   const ticket: Record<string, unknown> = {
     subject: input.subject,
-    comment: { [input.html ? 'html_body' : 'body']: input.body, public: input.public ?? true },
+    comment: { [input.html ? 'html_body' : 'body']: input.body, public: isPublic },
   };
   if (input.requesterId) ticket.requester_id = idNumber(input.requesterId);
   if (input.requesterEmail) {
@@ -402,7 +455,10 @@ export async function replyTicket(
   client: UpstreamClient,
   input: { ticketId: string; body: string; public: boolean; html?: boolean; status?: string },
 ) {
-  const actor = await actingUserId(client);
+  const person = await actingPerson(client);
+  if (isRestricted(person)) await ticketForPerson(client, person, ticketPath(input.ticketId));
+  await assertPersonMay(client, person, { publicComment: input.public, ticketEditing: input.status !== undefined });
+  const actor = person?.id;
   const ticket: Record<string, unknown> = {
     comment: {
       [input.html ? 'html_body' : 'body']: input.body,
@@ -474,9 +530,11 @@ export function ticketChange(input: TicketChange): Record<string, unknown> {
 
 export async function updateTicket(client: UpstreamClient, input: TicketChange & { ticketId: string }) {
   const ticket = ticketChange(input);
-  // The person must be an agent in Zendesk; the change itself is recorded as the connected user (a ticket update has no
-  // author field without a comment).
-  await actingUserId(client);
+  // The person must be an agent in Zendesk who may see and change the ticket; the change itself is recorded as the
+  // connected user (a ticket update has no author field without a comment).
+  const person = await actingPerson(client);
+  if (isRestricted(person)) await ticketForPerson(client, person, ticketPath(input.ticketId));
+  await assertPersonMay(client, person, { ticketEditing: true });
   return changedTicket(await client.put(ticketPath(input.ticketId), { ticket }));
 }
 
@@ -492,7 +550,8 @@ export async function updateTickets(
   input: { items: Array<TicketChange & { ticketId: string }> },
 ): Promise<BatchOutcome> {
   // The person is resolved once, before any row: a refusal sends nothing.
-  await actingUserId(client);
+  const person = await actingPerson(client);
+  await assertPersonMay(client, person, { ticketEditing: true });
   return runBatch(input.items, {
     check: (row, index) => {
       if (input.items.findIndex(other => other.ticketId === row.ticketId) !== index) return 'the same ticket as an earlier row';
@@ -503,8 +562,17 @@ export async function updateTickets(
         return 'nothing to change in this row';
       }
     },
-    sendOne: row =>
-      rowWrite(client.put(ticketPath(row.ticketId), { ticket: ticketChange(row) })).then(changedTicket),
+    sendOne: async row => {
+      if (isRestricted(person)) {
+        // Read before the write: a failure here certainly changed nothing, so the row is failed, not unknown.
+        try {
+          await ticketForPerson(client, person, ticketPath(row.ticketId));
+        } catch (error) {
+          throw new BatchRowNotSentError(describeError(error));
+        }
+      }
+      return rowWrite(client.put(ticketPath(row.ticketId), { ticket: ticketChange(row) })).then(changedTicket);
+    },
     describeError,
   });
 }
@@ -566,6 +634,8 @@ function macroPreview(result: { ticket: Record<string, unknown>; comment: Record
 }
 
 export async function previewMacro(client: UpstreamClient, input: { ticketId: string; macroId: string }) {
+  const person = await actingPerson(client);
+  if (isRestricted(person)) await ticketForPerson(client, person, ticketPath(input.ticketId));
   return macroPreview(await macroResult(client, input.ticketId, input.macroId));
 }
 
@@ -578,7 +648,9 @@ function refersToCurrentUser(macro: Record<string, unknown>): boolean {
 }
 
 export async function applyMacro(client: UpstreamClient, input: { ticketId: string; macroId: string }) {
-  const actor = await actingUserId(client);
+  const person = await actingPerson(client);
+  const actor = person?.id;
+  if (isRestricted(person)) await ticketForPerson(client, person, ticketPath(input.ticketId));
   if (actor !== undefined) {
     // Zendesk's preview runs as the connected user: for a person, a macro that names "the current user" would put the
     // connected user on the ticket or in the reply. Such a macro is refused rather than applied under the wrong name.
@@ -599,6 +671,11 @@ export async function applyMacro(client: UpstreamClient, input: { ticketId: stri
     };
   }
   if (Object.keys(ticket).length === 0) throw new Error('The macro changes nothing on this ticket; nothing was sent.');
+  const comment = ticket.comment as { public?: boolean } | undefined;
+  await assertPersonMay(client, person, {
+    publicComment: comment?.public === true,
+    ticketEditing: Object.keys(ticket).some(field => field !== 'comment'),
+  });
   return changedTicket(await client.put(ticketPath(input.ticketId), { ticket }));
 }
 
@@ -628,10 +705,14 @@ export async function mergeTickets(
 ) {
   if (input.sourceTicketIds.includes(input.targetTicketId)) throw new Error('A ticket cannot be merged into itself.');
   if (new Set(input.sourceTicketIds).size !== input.sourceTicketIds.length) throw new Error('A source ticket is named twice.');
-  // The person must be an agent in Zendesk. Zendesk writes the merge comments as the connected user: the merge
-  // endpoint has no author field.
-  await actingUserId(client);
+  // The person must be an agent in Zendesk who may see every ticket and merge. Zendesk writes the merge comments as the
+  // connected user: the merge endpoint has no author field.
   const isPublic = input.commentsPublic ?? false;
+  const person = await actingPerson(client);
+  if (isRestricted(person)) {
+    for (const id of [input.targetTicketId, ...input.sourceTicketIds]) await ticketForPerson(client, person, ticketPath(id));
+  }
+  await assertPersonMay(client, person, { merge: true, publicComment: isPublic });
   const answer = await client.post(`${ticketPath(input.targetTicketId)}/merge`, {
     ids: input.sourceTicketIds.map(idNumber),
     ...(input.targetComment ? { target_comment: input.targetComment } : {}),
