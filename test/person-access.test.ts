@@ -251,6 +251,15 @@ describe('changing as the person', () => {
     expect(text(await outside.call('update_user', { userId: '9', phone: '1' }))).toBe(PERSON_REFUSAL_TEXTS.end_users);
   });
 
+  it("writes an escalation note as the person, and lets a note alone through a role that may not edit tickets", async () => {
+    const roles = (url: URL) =>
+      url.pathname.endsWith('/custom_roles') ? json({ custom_roles: [{ id: 33, configuration: { ticket_editing: false } }] }) : undefined;
+    const { call, writes } = setup({ custom_role_id: 33 }, roles);
+    expect((await call('update_ticket', { ticketId: '101', note: 'Why' })).isError).toBeUndefined();
+    expect(writes()[0]?.body).toEqual({ ticket: { comment: { body: 'Why', public: false, author_id: ME } } });
+    expect(text(await call('update_ticket', { ticketId: '101', note: 'Why', priority: 'high' }))).toBe(PERSON_REFUSAL_TEXTS.ticket_editing);
+  });
+
   it('checks nothing more for an administrator', async () => {
     const { call, requests } = setup({ role: 'admin', ticket_restriction: 'assigned', only_private_comments: true, custom_role_id: 33 });
     expect((await call('reply_ticket', { ticketId: '102', body: 'Hi', public: true })).isError).toBeUndefined();

@@ -34,6 +34,11 @@ export function count(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+/** A list of Zendesk ids as strings; anything that is not an id is left out. */
+export function ids(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(idText).filter((id): id is string => id !== null) : [];
+}
+
 export function tags(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((tag): tag is string => typeof tag === 'string') : [];
 }
@@ -68,6 +73,8 @@ export const ticketSummaryShape = {
   createdAt: nullableText.describe('When the ticket was created (ISO 8601).'),
   updatedAt: nullableText.describe('When the ticket was last updated (ISO 8601).'),
   dueAt: nullableText.describe('Due date of a task (ISO 8601); null when none.'),
+  ccIds: z.array(z.string()).describe('User ids of the people CCed on the ticket.'),
+  followerIds: z.array(z.string()).describe('User ids of the agents following the ticket.'),
 };
 
 export const ticketSummary = z.strictObject(ticketSummaryShape);
@@ -89,6 +96,8 @@ export function toTicketSummary(value: unknown): TicketSummary {
     createdAt: text(ticket.created_at),
     updatedAt: text(ticket.updated_at),
     dueAt: text(ticket.due_at),
+    ccIds: ids(ticket.email_cc_ids),
+    followerIds: ids(ticket.follower_ids),
   };
 }
 

@@ -34,7 +34,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Zendesk 
 | `zendesk_get_job_status` | How a background job (a merge) is going. |
 | `zendesk_create_ticket` *(write)* | Create a ticket, also for a new requester by email. |
 | `zendesk_reply_ticket` *(write)* | A public reply (Zendesk emails it) or an internal note, optionally with a new status. |
-| `zendesk_update_ticket` *(write)* | Status, priority, type, subject, assignee, group, tags (add/remove), requester, organization, custom fields, due date. |
+| `zendesk_update_ticket` *(write)* | Status, priority, type, subject, assignee, group, tags (add/remove), requester, organization, custom fields, due date, CCs and followers, and an internal note in the same change (escalate in one call). |
 | `zendesk_update_tickets` *(write, batch)* | Status, priority, assignee, group and tags for up to 100 tickets, one request per row. |
 | `zendesk_apply_macro` *(write)* | Apply a macro's field changes and reply, as Zendesk's own preview gives them. |
 | `zendesk_merge_tickets` *(write)* | Merge up to 5 tickets into one (cannot be undone). |
